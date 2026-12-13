@@ -25,6 +25,11 @@ import math
 import re
 import time
 import socket
+import babase
+import threading
+import urllib.parse
+import urllib.request
+import json
 import bauiv1 as bui
 import bascenev1
 from babase import app
@@ -236,6 +241,57 @@ def save_radar_enabled(value):
         pass
 
 
+def _roster_account_id(entry):
+    """Return a stable account identifier when the host exposes one."""
+    if not isinstance(entry, dict):
+        return None
+    candidates = [entry.get(key) for key in
+                  ('account_id', 'accountID', 'accountId', 'account')]
+    for player in entry.get('players', []) or []:
+        if isinstance(player, dict):
+            candidates.extend(player.get(key) for key in
+                              ('account_id', 'accountID', 'accountId', 'account'))
+    for value in candidates:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, int) and value > 0:
+            return str(value)
+        if isinstance(value, dict):
+            for key in ('id', 'account_id', 'accountID'):
+                nested = value.get(key)
+                if nested is not None and str(nested).strip():
+                    return str(nested).strip()
+    return None
+
+
+def _roster_client_id(entry):
+    if not isinstance(entry, dict):
+        return None
+    value = entry.get('client_id', entry.get('clientID', entry.get('clientid')))
+    try:
+        value = int(value)
+        return value if value >= 0 else None
+    except Exception:
+        return None
+
+
+def _roster_player_name(entry):
+    if not isinstance(entry, dict):
+        return 'Unknown'
+    display = entry.get('display_string') or entry.get('displayString')
+    if display:
+        return str(display)
+    names = []
+    for player in entry.get('players', []) or []:
+        if not isinstance(player, dict):
+            continue
+        name = (player.get('name_full') or player.get('nameFull') or
+                player.get('name') or player.get('name_full_raw'))
+        if name:
+            names.append(str(name))
+    return ', '.join(names) if names else 'Unknown'
+
+
 auto_react_enabled = get_enabled_state('react', True)
 auto_reply_enabled = get_enabled_state('reply', True)
 auto_buyer_enabled = get_enabled_state('buyer', True)
@@ -264,6 +320,142 @@ my_own_client_id = None
 my_own_display_num = None
 radar_seen_account_ids = set()
 radar_enabled = get_radar_enabled()
+
+# Chat translator: only the local PartyWindow display is translated.
+chat_translate_enabled = bool(app.config.get('mahyar_chat_translate_enabled', False))
+_translation_cache = {}
+_translation_lock = threading.Lock()
+_party_chat_original = None
+_party_chat_hook_installed = False
+
+
+def save_chat_translate_enabled(value):
+    global chat_translate_enabled
+    chat_translate_enabled = bool(value)
+    try:
+        app.config['mahyar_chat_translate_enabled'] = chat_translate_enabled
+        app.config.commit()
+    except Exception as exc:
+        print(f'Chat translator setting error: {exc}')
+
+
+def translate_text_to_persian(text):
+    text = str(text).strip()
+    if not text:
+        return text
+    with _translation_lock:
+        cached = _translation_cache.get(text)
+    if cached:
+        return cached
+    query = urllib.parse.urlencode({
+        'client': 'gtx', 'sl': 'auto', 'tl': 'fa', 'dt': 't', 'q': text
+    })
+    request = urllib.request.Request(
+        'https://translate.googleapis.com/translate_a/single?' + query,
+        headers={'User-Agent': 'Mozilla/5.0'}
+    )
+    with urllib.request.urlopen(request, timeout=8) as response:
+        data = json.loads(response.read().decode('utf-8'))
+    translated = ''.join(
+        str(part[0]) for part in (data[0] or [])
+        if isinstance(part, list) and part and part[0]
+    ).strip()
+    if not translated:
+        raise ValueError('Translator returned empty text')
+    with _translation_lock:
+        _translation_cache[text] = translated
+        if len(_translation_cache) > 300:
+            _translation_cache.pop(next(iter(_translation_cache)))
+    return translated
+
+
+def _translate_chat_message_async(window, message, original_handler):
+    raw = str(message)
+    if ': ' in raw:
+        sender, body = raw.split(': ', 1)
+        prefix = sender + ': '
+    else:
+        prefix, body = '', raw
+    # Leave messages without Latin characters unchanged.
+    if not re.search(r'[A-Za-z]', body):
+        original_handler(window, raw)
+        return
+
+    def worker():
+        try:
+            translated = translate_text_to_persian(body)
+            result = prefix + translated
+        except Exception as exc:
+            print(f'Chat translation failed: {exc}')
+            result = prefix + '[ترجمه در دسترس نیست]'
+        try:
+            babase.pushcall(
+                lambda: _deliver_translated_message(window, result, original_handler),
+                from_other_thread=True
+            )
+        except Exception as exc:
+            print(f'Chat translation callback failed: {exc}')
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _deliver_translated_message(window, message, original_handler):
+    try:
+        root = getattr(window, '_root_widget', None)
+        if root is not None and root.exists():
+            original_handler(window, message)
+    except Exception as exc:
+        print(f'Chat display error: {exc}')
+
+
+def install_chat_translator_hook(party_module):
+    global _party_chat_original, _party_chat_hook_installed
+    if _party_chat_hook_installed:
+        return
+    original = party_module.PartyWindow.on_chat_message
+    _party_chat_original = original
+
+    def translated_on_chat_message(self, message):
+        if not chat_translate_enabled:
+            return original(self, message)
+        if bool(app.config.get('Chat Muted', False)):
+            return original(self, message)
+        _translate_chat_message_async(self, message, original)
+
+    party_module.PartyWindow.on_chat_message = translated_on_chat_message
+    _party_chat_hook_installed = True
+
+
+class ChatTranslatorWindow:
+    def __init__(self, source):
+        self.w = AR.cw(source=source, size=(300, 205), ps=AR.UIS() * 0.3)
+        AR.add_close_button(self.w, position=(270, 170))
+        tw(parent=self.w, text='Chat Translator', scale=0.9,
+           position=(150, 165), h_align='center', color=(0, 1, 1))
+        tw(parent=self.w, text='Translate English / Finglish to Persian',
+           scale=0.48, position=(150, 130), h_align='center', color=(0.9, 0.9, 1))
+        tw(parent=self.w, text='Only changes chat display on this device.',
+           scale=0.43, position=(150, 108), h_align='center', color=(0.8, 0.8, 0.8))
+        self.status = tw(parent=self.w,
+            text='Status: ON' if chat_translate_enabled else 'Status: OFF',
+            scale=0.7, position=(150, 75), h_align='center',
+            color=(0, 1, 0) if chat_translate_enabled else (1, 0.5, 0))
+        self.toggle_btn = bw(parent=self.w,
+            label='Turn OFF' if chat_translate_enabled else 'Turn ON',
+            size=(180, 32), position=(60, 25), on_activate_call=Call(self.toggle),
+            color=(0.7, 0.2, 0.2) if chat_translate_enabled else (0.2, 0.65, 0.25),
+            textcolor=(1, 1, 1), button_type='square', text_scale=0.7)
+
+    def toggle(self):
+        save_chat_translate_enabled(not chat_translate_enabled)
+        enabled = chat_translate_enabled
+        tw(self.status, text='Status: ON' if enabled else 'Status: OFF',
+           color=(0, 1, 0) if enabled else (1, 0.5, 0))
+        bw(self.toggle_btn, label='Turn OFF' if enabled else 'Turn ON',
+           color=(0.7, 0.2, 0.2) if enabled else (0.2, 0.65, 0.25))
+        bui.screenmessage('Chat Translator ON' if enabled else 'Chat Translator OFF',
+                          color=(0, 1, 0) if enabled else (1, 0.5, 0))
+        gs('dingSmall').play()
 
 _limits_cache = None
 _limits_cache_time = 0
@@ -362,9 +554,11 @@ def is_own_chat_message(message):
 
 def safe_chat_send(message):
     try:
-        CM(message)
+        CM(str(message))
+        return True
     except Exception as e:
         print(f"Chat send error: {e}")
+        return False
 
 
 original_connect_to_party = original_connect
@@ -1588,10 +1782,13 @@ class RadarWindow:
             color=(0, 1, 0) if radar_enabled else (1, 0.5, 0))
         s.toggle_btn = bw(parent=s.w,
             label='Turn OFF' if radar_enabled else 'Turn ON',
-            size=(140, 28), position=(125, 35),
+            size=(140, 28), position=(55, 35),
             on_activate_call=Call(s.toggle),
             color=(0.7, 0.2, 0.2) if radar_enabled else (0.2, 0.7, 0.2),
             textcolor=(1, 1, 1), button_type='square', text_scale=0.65)
+        bw(parent=s.w, label='Refresh', size=(110, 28), position=(220, 35),
+           on_activate_call=Call(s.build_lists), color=(0.25, 0.45, 0.7),
+           textcolor=(1, 1, 1), button_type='square', text_scale=0.65)
         s.build_lists()
         gs('swish').play()
 
@@ -1604,15 +1801,13 @@ class RadarWindow:
         saved = get_radar_players()
         online = []
         try:
-            for entry in get_roster():
-                account_id = entry.get('account_id')
-                client_id = entry.get('client_id')
-                if not isinstance(account_id, str) or not account_id.strip():
-                    continue
-                if client_id is None or int(client_id) < 0:
-                    continue
-                name = str(entry.get('display_string', 'Unknown'))
-                online.append((account_id, name, int(client_id)))
+            for entry in get_roster() or []:
+                account_id = _roster_account_id(entry)
+                cid = _roster_client_id(entry)
+                name = _roster_player_name(entry)
+                # Show every roster player, even when the host does not expose
+                # a stable account identifier for that player.
+                online.append((account_id, name, cid))
         except Exception as exc:
             print(f'Radar roster error: {exc}')
 
@@ -1620,21 +1815,25 @@ class RadarWindow:
         online_h = max(160, len(online) * row_h + 10)
         for i, (account_id, name, cid) in enumerate(online):
             y = online_h - (i + 1) * row_h
-            already = account_id in saved
+            cid_text = str(cid) if cid is not None else '?'
             tw(parent=s.online_container,
-               text=f'{name[:22]}  |  CID {cid}', scale=0.43,
+               text=f'{name[:21]}  |  CID {cid_text}', scale=0.43,
                position=(5, y + 15), color=(0.9, 0.9, 0.9))
-            tw(parent=s.online_container,
-               text=account_id[:34], scale=0.32,
-               position=(5, y + 1), color=(0.65, 0.75, 0.9))
-            bw(parent=s.online_container,
-               label='Edit' if already else 'Add', size=(58, 28),
-               position=(265, y + 5),
-               on_activate_call=Call(s.open_player, account_id, name),
-               color=(0.3, 0.5, 0.75) if already else (0.2, 0.65, 0.35),
-               textcolor=(1, 1, 1), button_type='square', text_scale=0.55)
+            if account_id:
+                already = account_id in saved
+                tw(parent=s.online_container, text=account_id[:34], scale=0.31,
+                   position=(5, y + 1), color=(0.65, 0.75, 0.9))
+                bw(parent=s.online_container,
+                   label='Edit' if already else 'Add', size=(58, 28),
+                   position=(265, y + 5),
+                   on_activate_call=Call(s.open_player, account_id, name),
+                   color=(0.3, 0.5, 0.75) if already else (0.2, 0.65, 0.35),
+                   textcolor=(1, 1, 1), button_type='square', text_scale=0.55)
+            else:
+                tw(parent=s.online_container, text='Stable ID unavailable',
+                   scale=0.31, position=(5, y + 1), color=(1, 0.65, 0.4))
         if not online:
-            tw(parent=s.online_container, text='No authenticated players online',
+            tw(parent=s.online_container, text='No players online',
                scale=0.48, position=(165, 75), h_align='center', color=(1, 0.7, 0.5))
         cw(s.online_container, size=(330, online_h))
 
@@ -1647,7 +1846,7 @@ class RadarWindow:
             tw(parent=s.saved_container,
                text=f'{name[:18]}  |  %{command}', scale=0.43,
                position=(5, y + 15), color=(0.9, 0.9, 0.9))
-            tw(parent=s.saved_container, text=account_id[:34], scale=0.32,
+            tw(parent=s.saved_container, text=str(account_id)[:34], scale=0.32,
                position=(5, y + 1), color=(0.65, 0.75, 0.9))
             bw(parent=s.saved_container, label='Edit', size=(48, 28),
                position=(235, y + 5),
@@ -1675,8 +1874,11 @@ class RadarWindow:
         s.build_lists()
 
     def toggle(s):
-        global radar_enabled
+        global radar_enabled, radar_seen_account_ids
         radar_enabled = not radar_enabled
+        if radar_enabled:
+            # Re-check currently online saved players after the user enables radar.
+            radar_seen_account_ids = set()
         save_radar_enabled(radar_enabled)
         bw(s.toggle_btn, label='Turn OFF' if radar_enabled else 'Turn ON',
            color=(0.7, 0.2, 0.2) if radar_enabled else (0.2, 0.7, 0.2))
@@ -1686,37 +1888,39 @@ class RadarWindow:
 
 
 def radar_check():
-    """Run each saved player's configured command once per join."""
-    global radar_seen_account_ids, radar_enabled
+    """Run each saved player's configured command once per observed join."""
+    global radar_seen_account_ids
     try:
-        roster = get_roster()
+        roster = get_roster() or []
+        if not radar_enabled:
+            radar_seen_account_ids = {
+                account_id for account_id in
+                (_roster_account_id(entry) for entry in roster) if account_id
+            }
+            return
+        saved = get_radar_players()
+        previous = set(radar_seen_account_ids)
         present = set()
-        if radar_enabled:
-            saved = get_radar_players()
-            for entry in roster:
-                account_id = entry.get('account_id')
-                client_id = entry.get('client_id')
-                if not isinstance(account_id, str) or not account_id:
-                    continue
-                if client_id is None or int(client_id) < 0:
-                    continue
+        for entry in roster:
+            account_id = _roster_account_id(entry)
+            cid = _roster_client_id(entry)
+            if not account_id:
+                continue
+            info = saved.get(account_id)
+            if account_id in previous:
                 present.add(account_id)
-                if account_id in radar_seen_account_ids:
-                    continue
-                info = saved.get(account_id)
-                if not isinstance(info, dict):
-                    continue
-                command = str(info.get('command', '')).strip().lstrip('%')
-                if not re.fullmatch(r'[A-Za-z0-9_]{1,24}', command):
-                    continue
-                # CID is looked up from this roster snapshot; it is never stored.
-                safe_chat_send(f'%{command} {int(client_id)}')
+                continue
+            if not isinstance(info, dict):
+                present.add(account_id)
+                continue
+            command = str(info.get('command', '')).strip().lstrip('%')
+            if not re.fullmatch(r'[A-Za-z0-9_]{1,24}', command):
+                present.add(account_id)
+                continue
+            # Keep it pending if the command could not be sent; next scan retries.
+            if cid is not None and safe_chat_send(f'%{command} {cid}'):
+                present.add(account_id)
                 push(f"Radar: {info.get('name', 'Player')} joined", color=(0, 1, 1))
-        else:
-            for entry in roster:
-                account_id = entry.get('account_id')
-                if isinstance(account_id, str) and account_id:
-                    present.add(account_id)
         radar_seen_account_ids = present
     except Exception as exc:
         print(f'Radar check error: {exc}')
@@ -1738,6 +1942,7 @@ class ModsMenu:
             ('Auto Buyer', AutoBuyerWindow, (0.2, 0.6, 0.8)),
             ('Auto React', ReactionEditorWindow, (0.8, 0.5, 0.2)),
             ('Auto Reply', AutoReplyEditorWindow, (0.3, 0.7, 0.4)),
+            ('Chat Translator', ChatTranslatorWindow, (0.15, 0.65, 0.65)),
             ('Spam', SpamWindow, (0.8, 0.3, 0.3)),
             ('Reconnect', ReconnectWindow, (0.4, 0.6, 0.4)),
             ('Ping', PingWindow, (0.3, 0.7, 0.9)),
@@ -1786,28 +1991,52 @@ SELL_PATTERN = re.compile(r'Sell ID:\s*(\w+)')
 BUY_PATTERN = re.compile(r'(\w+):\s*Buy\s*<\s*([\d,]+)\s+(\w+)\s*\([^)]+\)\s*>\s*for\s*([\d,]+)\s*coins(?:\?.*)?')
 
 
+def _remember_processed(store, key, max_items=1000):
+    if key in store:
+        return False
+    store.add(key)
+    while len(store) > max_items:
+        try:
+            store.pop()
+        except KeyError:
+            break
+    return True
+
+
 def process_sell(item_id):
-    if item_id in processed_sell_ids: return
-    processed_sell_ids.add(item_id)
-    if len(processed_sell_ids) > 100: processed_sell_ids.clear()
-    safe_chat_send(f"b {item_id}")
+    key = str(item_id).strip()
+    if not key or key in processed_sell_ids:
+        return False
+    # Mark only after the chat command has actually been accepted locally.
+    if safe_chat_send(f"b {key}"):
+        _remember_processed(processed_sell_ids, key)
+        return True
+    return False
 
 
 def process_buy(item_id, count, item_name, total_price):
-    current_limits = _get_cached_limits()
-    if item_name not in current_limits:
-        safe_chat_send("0 "); return
-    bid_key = f"{item_id}_{item_name}_{count}_{total_price}"
-    if bid_key in processed_buy_ids: return
-    processed_buy_ids.add(bid_key)
-    if len(processed_buy_ids) > 200: processed_buy_ids.clear()
-    if count <= 0: safe_chat_send("0 "); return
-    unit_price = total_price / count
-    limit = current_limits[item_name]
-    if unit_price <= limit:
-        safe_chat_send("1 ")
-    else:
-        safe_chat_send("0 ")
+    try:
+        count = int(count)
+        total_price = int(total_price)
+        item_name = str(item_name).lower().strip()
+        item_id = str(item_id).strip()
+        if not item_id or count <= 0 or total_price < 0:
+            return False
+        bid_key = f"{item_id}_{item_name}_{count}_{total_price}"
+        if bid_key in processed_buy_ids:
+            return False
+        current_limits = _get_cached_limits()
+        if item_name not in current_limits:
+            sent = safe_chat_send("0 ")
+        else:
+            unit_price = total_price / count
+            sent = safe_chat_send("1 " if unit_price <= float(current_limits[item_name]) else "0 ")
+        if sent:
+            _remember_processed(processed_buy_ids, bid_key, 1500)
+        return sent
+    except Exception as exc:
+        print(f'Auto Buyer processing error: {exc}')
+        return False
 
 
 def check_reaction(msg):
@@ -1996,6 +2225,7 @@ class byMahyar(Plugin):
         teck(1.0, s.radar_ear)
 
         from bauiv1lib import party
+        install_chat_translator_hook(party)
         o = party.PartyWindow.__init__
 
         def e(self, *a, **k):
@@ -2027,85 +2257,103 @@ class byMahyar(Plugin):
 
     def ear(s):
         try:
-            z = GCM()
-            teck(0.001, s.ear)
-
-            if not z:
-                s.last_msg_hash = ""
+            messages = GCM() or []
+            teck(0.15, s.ear)
+            current = tuple(str(item) for item in messages)
+            previous = getattr(s, '_chat_snapshot', ())
+            if current == previous:
                 return
+            overlap = 0
+            max_overlap = min(len(previous), len(current))
+            for size in range(max_overlap, 0, -1):
+                if previous[-size:] == current[:size]:
+                    overlap = size
+                    break
+            if not previous:
+                new_messages = current[-1:]
+            elif overlap:
+                new_messages = current[overlap:]
+            else:
+                # History may have been reset or truncated; process the newest
+                # entry once instead of replaying the entire chat log.
+                new_messages = current[-1:]
+            s._chat_snapshot = current
 
-            current_count = len(z)
-            last_msg = z[-1]
-            current_hash = f"{current_count}_{len(last_msg)}_{last_msg}"
-
-            if current_hash == s.last_msg_hash:
-                return
-
-            s.last_msg_hash = current_hash
-            msg = last_msg
-
-            try:
-                if auto_buyer_enabled:
-                    m = SELL_PATTERN.search(msg)
-                    if m:
-                        process_sell(m.group(1))
-                        return
-                    m = BUY_PATTERN.search(msg)
-                    if m:
-                        process_buy(m.group(1), int(m.group(2).replace(',', '')), m.group(3).lower(), int(m.group(4).replace(',', '')))
-                        return
-            except: pass
-
-            try:
-                if check_spam_command(msg): return
-            except: pass
-            try:
-                if check_auto_reply(msg): return
-            except: pass
-            try:
-                if check_filter(msg): return
-            except: pass
-            try:
-                check_reaction(msg)
-            except: pass
-
+            for msg in new_messages:
+                try:
+                    if auto_buyer_enabled:
+                        sell_match = SELL_PATTERN.search(msg)
+                        if sell_match:
+                            process_sell(sell_match.group(1))
+                        buy_match = BUY_PATTERN.search(msg)
+                        if buy_match:
+                            process_buy(
+                                buy_match.group(1),
+                                int(buy_match.group(2).replace(',', '')),
+                                buy_match.group(3).lower(),
+                                int(buy_match.group(4).replace(',', ''))
+                            )
+                except Exception as exc:
+                    print(f'Auto Buyer message error: {exc}')
+                try:
+                    check_spam_command(msg)
+                except Exception as exc:
+                    print(f'Spam command handler error: {exc}')
+                try:
+                    check_auto_reply(msg)
+                except Exception as exc:
+                    print(f'Auto Reply handler error: {exc}')
+                try:
+                    check_filter(msg)
+                except Exception as exc:
+                    print(f'Filter handler error: {exc}')
+                try:
+                    check_reaction(msg)
+                except Exception as exc:
+                    print(f'Auto React handler error: {exc}')
         except Exception as e:
             try:
-                teck(0.001, s.ear)
-            except:
+                teck(0.25, s.ear)
+            except Exception:
                 pass
             print(f"Error in ear: {e}")
 
     def calc_ear(s):
         try:
-            z = GCM()
+            messages = GCM() or []
             teck(0.2, s.calc_ear)
-
-            if not z:
-                s.last_calc_hash = ""
+            current = tuple(str(item) for item in messages)
+            previous = getattr(s, '_calc_chat_snapshot', ())
+            if current == previous:
                 return
-
-            current_count = len(z)
-            last_msg = z[-1]
-            current_hash = f"{current_count}_{len(last_msg)}_{last_msg}"
-
-            if current_hash == s.last_calc_hash:
-                return
-
-            s.last_calc_hash = current_hash
-
-            try:
-                if not is_own_chat_message(last_msg):
-                    return
-                content = last_msg.split(': ', 1)[1].strip()
-                result = detect_calculation(content)
-                if result:
-                    safe_chat_send(result)
-            except: pass
+            overlap = 0
+            for size in range(min(len(previous), len(current)), 0, -1):
+                if previous[-size:] == current[:size]:
+                    overlap = size
+                    break
+            if not previous:
+                new_messages = current[-1:]
+            elif overlap:
+                new_messages = current[overlap:]
+            else:
+                new_messages = current[-1:]
+            s._calc_chat_snapshot = current
+            for last_msg in new_messages:
+                try:
+                    if not is_own_chat_message(last_msg):
+                        continue
+                    if ': ' not in last_msg:
+                        continue
+                    content = last_msg.split(': ', 1)[1].strip()
+                    result = detect_calculation(content)
+                    if result:
+                        safe_chat_send(result)
+                except Exception as exc:
+                    print(f'Calculator message error: {exc}')
         except Exception as e:
             try:
-                teck(0.2, s.calc_ear)
-            except:
+                teck(0.25, s.calc_ear)
+            except Exception:
                 pass
             print(f"Error in calc_ear: {e}")
 
