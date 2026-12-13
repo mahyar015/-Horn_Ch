@@ -204,6 +204,38 @@ def save_filter_reply(value):
         pass
 
 
+def get_radar_players():
+    """Return saved radar players keyed by their stable account id."""
+    try:
+        saved = app.config.get('mahyar_radar_players', {})
+        return dict(saved) if isinstance(saved, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_radar_players(players):
+    try:
+        app.config['mahyar_radar_players'] = dict(players)
+        app.config.commit()
+    except Exception as exc:
+        print(f"Radar save error: {exc}")
+
+
+def get_radar_enabled():
+    try:
+        return bool(app.config.get('mahyar_radar_enabled', True))
+    except Exception:
+        return True
+
+
+def save_radar_enabled(value):
+    try:
+        app.config['mahyar_radar_enabled'] = bool(value)
+        app.config.commit()
+    except Exception:
+        pass
+
+
 auto_react_enabled = get_enabled_state('react', True)
 auto_reply_enabled = get_enabled_state('reply', True)
 auto_buyer_enabled = get_enabled_state('buyer', True)
@@ -227,8 +259,11 @@ auto_reconnect_enabled = False
 auto_reconnect_busy = False
 
 my_own_name = None
+my_own_display_name = None
 my_own_client_id = None
 my_own_display_num = None
+radar_seen_account_ids = set()
+radar_enabled = get_radar_enabled()
 
 _limits_cache = None
 _limits_cache_time = 0
@@ -281,24 +316,48 @@ class AR:
 
 def get_my_ids():
     global my_own_client_id, my_own_display_num, my_own_name
+    global my_own_display_name
     try:
         roster = get_roster()
-        if not my_own_name: return None, None
+        if not my_own_name:
+            return None, None
         for entry in roster:
-            display = entry.get('display_string', '')
+            display = str(entry.get('display_string', '') or '')
             if display.endswith(my_own_name):
                 my_own_client_id = entry.get('client_id')
+                my_own_display_name = display
                 players = entry.get('players', [])
                 if players:
                     name_full = players[0].get('name_full', '')
                     if name_full and ' ' in name_full:
-                        try: my_own_display_num = int(name_full.split(' ')[0])
-                        except: my_own_display_num = None
+                        try:
+                            my_own_display_num = int(name_full.split(' ')[0])
+                        except Exception:
+                            my_own_display_num = None
                 return my_own_client_id, my_own_display_num
         return None, None
     except Exception as e:
         print(f"Error getting IDs: {e}")
         return None, None
+
+
+def is_own_chat_message(message):
+    """True only when a chat line is explicitly attributed to this account."""
+    global my_own_name, my_own_display_name
+    try:
+        if ': ' not in message:
+            return False
+        sender = message.split(': ', 1)[0].strip().casefold()
+        if not sender:
+            return False
+        if not my_own_display_name:
+            get_my_ids()
+        accepted = {str(x).strip().casefold() for x in
+                    (my_own_name, my_own_display_name) if x}
+        return sender in accepted
+    except Exception:
+        return False
+
 
 
 def safe_chat_send(message):
@@ -329,10 +388,10 @@ def check_auto_reply(msg):
         if ': ' in msg:
             parts = msg.split(': ', 1)
             sender = parts[0].strip(); content = parts[1].strip()
-        if sender and my_own_name:
-            if sender == my_own_name: return False
+        if not is_own_chat_message(msg):
+            return False
 
-        content_stripped = content.strip().lower()
+        content_stripped = content.strip().casefold()
 
         for keyword, response in get_auto_replies().items():
             kw_lower = keyword.lower().strip()
@@ -767,7 +826,7 @@ class AddAutoReplyWindow:
         s.w = AR.cw(source=source, size=(260, 210), ps=AR.UIS() * 0.3)
         AR.add_close_button(s.w, position=(230, 175))
         tw(parent=s.w, text='Add Auto Reply', scale=0.8, position=(130, 170), h_align='center', color=(1, 1, 0))
-        tw(parent=s.w, text='When contains:', scale=0.5, position=(130, 142), h_align='center', color=(1, 1, 1))
+        tw(parent=s.w, text='Exact message:', scale=0.5, position=(130, 142), h_align='center', color=(1, 1, 1))
         s.keyword_input = tw(parent=s.w, text='', editable=True, scale=0.8, position=(25, 112), size=(210, 28), h_align='center', color=(0.9, 0.9, 0.9))
         tw(parent=s.w, text='Reply:', scale=0.5, position=(130, 85), h_align='center', color=(1, 1, 1))
         s.response_input = tw(parent=s.w, text='', editable=True, scale=0.8, position=(25, 55), size=(210, 28), h_align='center', color=(0.9, 0.9, 0.9))
@@ -1467,93 +1526,200 @@ class EditPlaceWindow:
         gs('dingSmallHigh').play()
 
 
-# A local text-conversion utility. It does not read, intercept, or send chat messages.
-PERSIAN_ALPHABET = 'اآبپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی'
-PERSIAN_SYMBOLS = '∆∇∈∉∋∌∑∏∐√∛∜∞∠∡∢∣∥∦∧∨∩∪∫∬∭∮∯∰∱∲∳∴'
-ALPHABET_ENCODE = dict(zip(PERSIAN_ALPHABET, PERSIAN_SYMBOLS))
-ALPHABET_DECODE = {value: key for key, value in ALPHABET_ENCODE.items()}
-
-
-def alphabet_encode(value):
-    return ''.join(ALPHABET_ENCODE.get(char, char) for char in value)
-
-
-def alphabet_decode(value):
-    return ''.join(ALPHABET_DECODE.get(char, char) for char in value)
-
-
-class AlphabetToolWindow:
-    """Standalone alphabet converter; intentionally separate from public chat."""
-    def __init__(s, source):
-        s.enabled = get_enabled_state('alphabet_tool', True)
-        s.w = AR.cw(source=source, size=(310, 340), ps=AR.UIS() * 0.3)
-        AR.add_close_button(s.w, position=(280, 305))
-        tw(parent=s.w, text='Secret Alphabet Tool', scale=0.85,
-           position=(155, 300), h_align='center', color=(0, 1, 1))
-        tw(parent=s.w, text='Local conversion only - not connected to chat',
-           scale=0.42, position=(155, 275), h_align='center', color=(0.8, 0.8, 0.9))
-        s.toggle_btn = bw(
-            parent=s.w, label='Tool: ON' if s.enabled else 'Tool: OFF',
-            size=(260, 28), position=(25, 235),
-            on_activate_call=Call(s.toggle),
-            color=(0.2, 0.65, 0.25) if s.enabled else (0.65, 0.2, 0.2),
-            textcolor=(1, 1, 1), button_type='square', text_scale=0.7)
-        tw(parent=s.w, text='Enter Persian text or coded symbols:', scale=0.5,
-           position=(155, 205), h_align='center', color=(1, 1, 1))
-        s.input = tw(parent=s.w, text='', editable=True, scale=0.75,
-                     position=(25, 165), size=(260, 30), h_align='center',
-                     color=(0.95, 0.95, 0.95), maxwidth=250)
-        bw(parent=s.w, label='Encode', size=(120, 30), position=(25, 120),
-           on_activate_call=Call(s.encode), color=(0.2, 0.45, 0.75),
+class RadarCommandWindow:
+    """Set the one chat command to run when a saved account joins."""
+    def __init__(s, source, account_id, player_name, parent_window=None):
+        s.account_id = str(account_id)
+        s.player_name = str(player_name)
+        s.parent_window = parent_window
+        saved = get_radar_players().get(s.account_id, {})
+        command = str(saved.get('command', 'k'))
+        s.w = AR.cw(source=source, size=(290, 205), ps=AR.UIS() * 0.3)
+        AR.add_close_button(s.w, position=(260, 170))
+        tw(parent=s.w, text='Radar Command', scale=0.85,
+           position=(145, 165), h_align='center', color=(0, 1, 1))
+        tw(parent=s.w, text=s.player_name[:28], scale=0.55,
+           position=(145, 137), h_align='center', color=(1, 1, 1))
+        tw(parent=s.w, text='Command code (example: k)', scale=0.5,
+           position=(145, 105), h_align='center', color=(0.8, 0.8, 1))
+        s.command_input = tw(parent=s.w, text=command, editable=True,
+           scale=0.85, position=(35, 70), size=(220, 28),
+           h_align='center', color=(0.9, 0.9, 0.9))
+        bw(parent=s.w, label='Save', size=(110, 30), position=(90, 20),
+           on_activate_call=Call(s.save), color=(0.2, 0.7, 0.3),
            textcolor=(1, 1, 1), button_type='square', text_scale=0.7)
-        bw(parent=s.w, label='Decode', size=(120, 30), position=(165, 120),
-           on_activate_call=Call(s.decode), color=(0.45, 0.35, 0.7),
-           textcolor=(1, 1, 1), button_type='square', text_scale=0.7)
-        tw(parent=s.w, text='Result (select and copy manually):', scale=0.5,
-           position=(155, 92), h_align='center', color=(0.8, 1, 0.8))
-        s.output = tw(parent=s.w, text='', editable=True, scale=0.75,
-                      position=(25, 48), size=(260, 34), h_align='center',
-                      color=(0.4, 1, 0.7), maxwidth=250)
-        bw(parent=s.w, label='Clear', size=(120, 25), position=(95, 12),
-           on_activate_call=Call(s.clear), color=(0.55, 0.25, 0.25),
-           textcolor=(1, 1, 1), button_type='square', text_scale=0.6)
         gs('swish').play()
+
+    def save(s):
+        command = tw(query=s.command_input).strip().lstrip('%').strip()
+        if not re.fullmatch(r'[A-Za-z0-9_]{1,24}', command):
+            AR.err('Use 1-24 letters, numbers or underscore!')
+            return
+        players = get_radar_players()
+        players[s.account_id] = {
+            'name': s.player_name[:64],
+            'command': command,
+        }
+        save_radar_players(players)
+        bui.screenmessage('Radar player saved!', color=(0, 1, 0))
+        gs('dingSmallHigh').play()
+        if s.parent_window:
+            s.parent_window.build_lists()
+        AR.swish(s.w)
+
+
+class RadarWindow:
+    def __init__(s, source):
+        s.w = AR.cw(source=source, size=(390, 535), ps=AR.UIS() * 0.3)
+        AR.add_close_button(s.w, position=(360, 500))
+        tw(parent=s.w, text='Player Radar', scale=1.0,
+           position=(195, 500), h_align='center', color=(0, 1, 1))
+        tw(parent=s.w, text='ONLINE PLAYERS  •  Add by stable account ID',
+           scale=0.48, position=(195, 465), h_align='center', color=(1, 1, 0.8))
+        s.online_scroll = sw(parent=s.w, size=(350, 155), position=(20, 300))
+        s.online_container = cw(parent=s.online_scroll, size=(330, 160), background=False)
+        tw(parent=s.w, text='SAVED PLAYERS', scale=0.55,
+           position=(195, 280), h_align='center', color=(0.7, 1, 0.8))
+        s.saved_scroll = sw(parent=s.w, size=(350, 155), position=(20, 105))
+        s.saved_container = cw(parent=s.saved_scroll, size=(330, 160), background=False)
+        s.status_text = tw(parent=s.w,
+            text='Radar: ON' if radar_enabled else 'Radar: OFF',
+            scale=0.55, position=(195, 78), h_align='center',
+            color=(0, 1, 0) if radar_enabled else (1, 0.5, 0))
+        s.toggle_btn = bw(parent=s.w,
+            label='Turn OFF' if radar_enabled else 'Turn ON',
+            size=(140, 28), position=(125, 35),
+            on_activate_call=Call(s.toggle),
+            color=(0.7, 0.2, 0.2) if radar_enabled else (0.2, 0.7, 0.2),
+            textcolor=(1, 1, 1), button_type='square', text_scale=0.65)
+        s.build_lists()
+        gs('swish').play()
+
+    def build_lists(s):
+        for child in s.online_container.get_children():
+            child.delete()
+        for child in s.saved_container.get_children():
+            child.delete()
+
+        saved = get_radar_players()
+        online = []
+        try:
+            for entry in get_roster():
+                account_id = entry.get('account_id')
+                client_id = entry.get('client_id')
+                if not isinstance(account_id, str) or not account_id.strip():
+                    continue
+                if client_id is None or int(client_id) < 0:
+                    continue
+                name = str(entry.get('display_string', 'Unknown'))
+                online.append((account_id, name, int(client_id)))
+        except Exception as exc:
+            print(f'Radar roster error: {exc}')
+
+        row_h = 42
+        online_h = max(160, len(online) * row_h + 10)
+        for i, (account_id, name, cid) in enumerate(online):
+            y = online_h - (i + 1) * row_h
+            already = account_id in saved
+            tw(parent=s.online_container,
+               text=f'{name[:22]}  |  CID {cid}', scale=0.43,
+               position=(5, y + 15), color=(0.9, 0.9, 0.9))
+            tw(parent=s.online_container,
+               text=account_id[:34], scale=0.32,
+               position=(5, y + 1), color=(0.65, 0.75, 0.9))
+            bw(parent=s.online_container,
+               label='Edit' if already else 'Add', size=(58, 28),
+               position=(265, y + 5),
+               on_activate_call=Call(s.open_player, account_id, name),
+               color=(0.3, 0.5, 0.75) if already else (0.2, 0.65, 0.35),
+               textcolor=(1, 1, 1), button_type='square', text_scale=0.55)
+        if not online:
+            tw(parent=s.online_container, text='No authenticated players online',
+               scale=0.48, position=(165, 75), h_align='center', color=(1, 0.7, 0.5))
+        cw(s.online_container, size=(330, online_h))
+
+        saved_items = list(saved.items())
+        saved_h = max(160, len(saved_items) * row_h + 10)
+        for i, (account_id, info) in enumerate(saved_items):
+            y = saved_h - (i + 1) * row_h
+            name = str(info.get('name', 'Unknown'))
+            command = str(info.get('command', 'k'))
+            tw(parent=s.saved_container,
+               text=f'{name[:18]}  |  %{command}', scale=0.43,
+               position=(5, y + 15), color=(0.9, 0.9, 0.9))
+            tw(parent=s.saved_container, text=account_id[:34], scale=0.32,
+               position=(5, y + 1), color=(0.65, 0.75, 0.9))
+            bw(parent=s.saved_container, label='Edit', size=(48, 28),
+               position=(235, y + 5),
+               on_activate_call=Call(s.open_player, account_id, name),
+               color=(0.3, 0.5, 0.75), textcolor=(1, 1, 1),
+               button_type='square', text_scale=0.5)
+            bw(parent=s.saved_container, label='X', size=(30, 28),
+               position=(285, y + 5),
+               on_activate_call=Call(s.delete_player, account_id),
+               color=(0.7, 0.2, 0.2), textcolor=(1, 1, 1),
+               button_type='square', text_scale=0.55)
+        if not saved_items:
+            tw(parent=s.saved_container, text='No saved players yet',
+               scale=0.48, position=(165, 75), h_align='center', color=(1, 0.7, 0.5))
+        cw(s.saved_container, size=(330, saved_h))
+
+    def open_player(s, account_id, name):
+        RadarCommandWindow(s.w, account_id, name, parent_window=s)
+
+    def delete_player(s, account_id):
+        players = get_radar_players()
+        players.pop(account_id, None)
+        save_radar_players(players)
+        bui.screenmessage('Radar player removed', color=(1, 0.5, 0))
+        s.build_lists()
 
     def toggle(s):
-        s.enabled = not s.enabled
-        save_enabled_state('alphabet_tool', s.enabled)
-        bw(s.toggle_btn, label='Tool: ON' if s.enabled else 'Tool: OFF',
-           color=(0.2, 0.65, 0.25) if s.enabled else (0.65, 0.2, 0.2))
-        bui.screenmessage('Alphabet Tool ON' if s.enabled else 'Alphabet Tool OFF',
-                          color=(0, 1, 0) if s.enabled else (1, 0.5, 0))
+        global radar_enabled
+        radar_enabled = not radar_enabled
+        save_radar_enabled(radar_enabled)
+        bw(s.toggle_btn, label='Turn OFF' if radar_enabled else 'Turn ON',
+           color=(0.7, 0.2, 0.2) if radar_enabled else (0.2, 0.7, 0.2))
+        tw(s.status_text, text='Radar: ON' if radar_enabled else 'Radar: OFF',
+           color=(0, 1, 0) if radar_enabled else (1, 0.5, 0))
         gs('dingSmall').play()
 
-    def encode(s):
-        if not s.enabled:
-            AR.err('Turn the tool ON first!')
-            return
-        value = tw(query=s.input)
-        if not value:
-            AR.err('Enter text first!')
-            return
-        tw(s.output, text=alphabet_encode(value))
-        gs('dingSmallHigh').play()
 
-    def decode(s):
-        if not s.enabled:
-            AR.err('Turn the tool ON first!')
-            return
-        value = tw(query=s.input)
-        if not value:
-            AR.err('Enter coded text first!')
-            return
-        tw(s.output, text=alphabet_decode(value))
-        gs('dingSmallHigh').play()
-
-    def clear(s):
-        tw(s.input, text='')
-        tw(s.output, text='')
-        gs('swish').play()
+def radar_check():
+    """Run each saved player's configured command once per join."""
+    global radar_seen_account_ids, radar_enabled
+    try:
+        roster = get_roster()
+        present = set()
+        if radar_enabled:
+            saved = get_radar_players()
+            for entry in roster:
+                account_id = entry.get('account_id')
+                client_id = entry.get('client_id')
+                if not isinstance(account_id, str) or not account_id:
+                    continue
+                if client_id is None or int(client_id) < 0:
+                    continue
+                present.add(account_id)
+                if account_id in radar_seen_account_ids:
+                    continue
+                info = saved.get(account_id)
+                if not isinstance(info, dict):
+                    continue
+                command = str(info.get('command', '')).strip().lstrip('%')
+                if not re.fullmatch(r'[A-Za-z0-9_]{1,24}', command):
+                    continue
+                # CID is looked up from this roster snapshot; it is never stored.
+                safe_chat_send(f'%{command} {int(client_id)}')
+                push(f"Radar: {info.get('name', 'Player')} joined", color=(0, 1, 1))
+        else:
+            for entry in roster:
+                account_id = entry.get('account_id')
+                if isinstance(account_id, str) and account_id:
+                    present.add(account_id)
+        radar_seen_account_ids = present
+    except Exception as exc:
+        print(f'Radar check error: {exc}')
 
 
 class ModsMenu:
@@ -1565,7 +1731,7 @@ class ModsMenu:
         tw(parent=s.w, text='Mods Menu', scale=1.2, position=(200, 575), h_align='center', color=(0, 1, 1))
 
         s.scroll = sw(parent=s.w, size=(340, 520), position=(30, 25))
-        s.container = cw(parent=s.scroll, size=(320, 965), background=False)
+        s.container = cw(parent=s.scroll, size=(320, 1000), background=False)
 
         buttons = [
             ('Calculator', Calculator, (0, 0.3, 0.8)),
@@ -1576,12 +1742,12 @@ class ModsMenu:
             ('Reconnect', ReconnectWindow, (0.4, 0.6, 0.4)),
             ('Ping', PingWindow, (0.3, 0.7, 0.9)),
             ('Filter', FilterWindow, (0.7, 0.4, 0.9)),
-            ('Secret Alphabet', AlphabetToolWindow, (0.25, 0.55, 0.7)),
+            ('Player Radar', RadarWindow, (0.15, 0.55, 0.55)),
             ('Edit Place', None, (0.6, 0.4, 0.7)),
         ]
 
         s.item_buttons = []
-        y_pos = 905
+        y_pos = 940
         for label, cls, color in buttons:
             btn = bw(
                 parent=s.container,
@@ -1597,7 +1763,7 @@ class ModsMenu:
             s.item_buttons.append(btn)
             y_pos -= 65
 
-        cw(s.container, size=(320, 965))
+        cw(s.container, size=(320, 1000))
 
         gs('swish').play()
 
@@ -1827,6 +1993,7 @@ class byMahyar(Plugin):
         teck(0.5, s.ear)
         teck(0.5, s.calc_ear)
         teck(1, s.reconnect_ear)
+        teck(1.0, s.radar_ear)
 
         from bauiv1lib import party
         o = party.PartyWindow.__init__
@@ -1928,10 +2095,9 @@ class byMahyar(Plugin):
             s.last_calc_hash = current_hash
 
             try:
-                content = last_msg
-                if ': ' in last_msg:
-                    _, content = last_msg.split(': ', 1)
-                content = content.strip()
+                if not is_own_chat_message(last_msg):
+                    return
+                content = last_msg.split(': ', 1)[1].strip()
                 result = detect_calculation(content)
                 if result:
                     safe_chat_send(result)
@@ -1953,6 +2119,13 @@ class byMahyar(Plugin):
             except:
                 pass
             print(f"Error in reconnect_ear: {e}")
+
+    def radar_ear(s):
+        try:
+            teck(1.0, s.radar_ear)
+            radar_check()
+        except Exception as e:
+            print(f"Error in radar_ear: {e}")
 
     def delayed_open(s, cls, btn):
         teck(0.05, lambda: cls(btn))
