@@ -1,4 +1,4 @@
-from babase import Plugin
+from babase import Plugin, pushcall
 from bauiv1 import (
     containerwidget as cw,
     buttonwidget as bw,
@@ -24,12 +24,13 @@ from bascenev1 import (
 import math
 import re
 import time
-import socket
-import babase
+import datetime
 import threading
+import queue
 import urllib.parse
 import urllib.request
 import json
+from html.parser import HTMLParser
 import bauiv1 as bui
 import bascenev1
 from babase import app
@@ -73,8 +74,8 @@ def save_limits(limits):
 def get_reactions():
     try:
         saved = app.config.get('mahyar_reactions_v18', None)
-        if saved:
-            d = dict(DEFAULT_REACTIONS); d.update(saved); return d
+        if isinstance(saved, dict):
+            return dict(saved)
     except: pass
     return dict(DEFAULT_REACTIONS)
 
@@ -88,8 +89,8 @@ def save_reactions(reactions):
 def get_cooldowns():
     try:
         saved = app.config.get('mahyar_cooldowns_v18', None)
-        if saved:
-            d = dict(DEFAULT_COOLDOWNS); d.update(saved); return d
+        if isinstance(saved, dict):
+            return dict(saved)
     except: pass
     return dict(DEFAULT_COOLDOWNS)
 
@@ -161,22 +162,42 @@ def save_server(ip, port):
     except: pass
 
 
+# Keep a live in-memory copy as well as the persistent app config.
+# The in-memory value also protects position changes if a config commit is delayed.
+_mods_button_position_memory = None
+
 def get_mods_button_position(default_x=None, default_y=None):
+    global _mods_button_position_memory
+    try:
+        if _mods_button_position_memory is not None:
+            return (float(_mods_button_position_memory[0]),
+                    float(_mods_button_position_memory[1]))
+    except Exception:
+        _mods_button_position_memory = None
     try:
         x = app.config.get('mahyar_mods_btn_x', default_x)
         y = app.config.get('mahyar_mods_btn_y', default_y)
-        return float(x), float(y)
-    except:
-        return default_x, default_y
+        if x is not None and y is not None:
+            _mods_button_position_memory = (float(x), float(y))
+            return _mods_button_position_memory
+    except Exception:
+        pass
+    return default_x, default_y
 
 
 def save_mods_button_position(x, y):
+    global _mods_button_position_memory
     try:
-        app.config['mahyar_mods_btn_x'] = float(x)
-        app.config['mahyar_mods_btn_y'] = float(y)
+        x, y = float(x), float(y)
+        _mods_button_position_memory = (x, y)
+    except Exception:
+        return
+    try:
+        app.config['mahyar_mods_btn_x'] = x
+        app.config['mahyar_mods_btn_y'] = y
         app.config.commit()
-    except:
-        pass
+    except Exception as exc:
+        print('Mods position config save error: %s' % exc)
 
 
 def get_filter_words():
@@ -209,89 +230,6 @@ def save_filter_reply(value):
         pass
 
 
-def get_radar_players():
-    """Return saved radar players keyed by their stable account id."""
-    try:
-        saved = app.config.get('mahyar_radar_players', {})
-        return dict(saved) if isinstance(saved, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_radar_players(players):
-    try:
-        app.config['mahyar_radar_players'] = dict(players)
-        app.config.commit()
-    except Exception as exc:
-        print(f"Radar save error: {exc}")
-
-
-def get_radar_enabled():
-    try:
-        return bool(app.config.get('mahyar_radar_enabled', True))
-    except Exception:
-        return True
-
-
-def save_radar_enabled(value):
-    try:
-        app.config['mahyar_radar_enabled'] = bool(value)
-        app.config.commit()
-    except Exception:
-        pass
-
-
-def _roster_account_id(entry):
-    """Return a stable account identifier when the host exposes one."""
-    if not isinstance(entry, dict):
-        return None
-    candidates = [entry.get(key) for key in
-                  ('account_id', 'accountID', 'accountId', 'account')]
-    for player in entry.get('players', []) or []:
-        if isinstance(player, dict):
-            candidates.extend(player.get(key) for key in
-                              ('account_id', 'accountID', 'accountId', 'account'))
-    for value in candidates:
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        if isinstance(value, int) and value > 0:
-            return str(value)
-        if isinstance(value, dict):
-            for key in ('id', 'account_id', 'accountID'):
-                nested = value.get(key)
-                if nested is not None and str(nested).strip():
-                    return str(nested).strip()
-    return None
-
-
-def _roster_client_id(entry):
-    if not isinstance(entry, dict):
-        return None
-    value = entry.get('client_id', entry.get('clientID', entry.get('clientid')))
-    try:
-        value = int(value)
-        return value if value >= 0 else None
-    except Exception:
-        return None
-
-
-def _roster_player_name(entry):
-    if not isinstance(entry, dict):
-        return 'Unknown'
-    display = entry.get('display_string') or entry.get('displayString')
-    if display:
-        return str(display)
-    names = []
-    for player in entry.get('players', []) or []:
-        if not isinstance(player, dict):
-            continue
-        name = (player.get('name_full') or player.get('nameFull') or
-                player.get('name') or player.get('name_full_raw'))
-        if name:
-            names.append(str(name))
-    return ', '.join(names) if names else 'Unknown'
-
-
 auto_react_enabled = get_enabled_state('react', True)
 auto_reply_enabled = get_enabled_state('reply', True)
 auto_buyer_enabled = get_enabled_state('buyer', True)
@@ -315,147 +253,8 @@ auto_reconnect_enabled = False
 auto_reconnect_busy = False
 
 my_own_name = None
-my_own_display_name = None
 my_own_client_id = None
 my_own_display_num = None
-radar_seen_account_ids = set()
-radar_enabled = get_radar_enabled()
-
-# Chat translator: only the local PartyWindow display is translated.
-chat_translate_enabled = bool(app.config.get('mahyar_chat_translate_enabled', False))
-_translation_cache = {}
-_translation_lock = threading.Lock()
-_party_chat_original = None
-_party_chat_hook_installed = False
-
-
-def save_chat_translate_enabled(value):
-    global chat_translate_enabled
-    chat_translate_enabled = bool(value)
-    try:
-        app.config['mahyar_chat_translate_enabled'] = chat_translate_enabled
-        app.config.commit()
-    except Exception as exc:
-        print(f'Chat translator setting error: {exc}')
-
-
-def translate_text_to_persian(text):
-    text = str(text).strip()
-    if not text:
-        return text
-    with _translation_lock:
-        cached = _translation_cache.get(text)
-    if cached:
-        return cached
-    query = urllib.parse.urlencode({
-        'client': 'gtx', 'sl': 'auto', 'tl': 'fa', 'dt': 't', 'q': text
-    })
-    request = urllib.request.Request(
-        'https://translate.googleapis.com/translate_a/single?' + query,
-        headers={'User-Agent': 'Mozilla/5.0'}
-    )
-    with urllib.request.urlopen(request, timeout=8) as response:
-        data = json.loads(response.read().decode('utf-8'))
-    translated = ''.join(
-        str(part[0]) for part in (data[0] or [])
-        if isinstance(part, list) and part and part[0]
-    ).strip()
-    if not translated:
-        raise ValueError('Translator returned empty text')
-    with _translation_lock:
-        _translation_cache[text] = translated
-        if len(_translation_cache) > 300:
-            _translation_cache.pop(next(iter(_translation_cache)))
-    return translated
-
-
-def _translate_chat_message_async(window, message, original_handler):
-    raw = str(message)
-    if ': ' in raw:
-        sender, body = raw.split(': ', 1)
-        prefix = sender + ': '
-    else:
-        prefix, body = '', raw
-    # Leave messages without Latin characters unchanged.
-    if not re.search(r'[A-Za-z]', body):
-        original_handler(window, raw)
-        return
-
-    def worker():
-        try:
-            translated = translate_text_to_persian(body)
-            result = prefix + translated
-        except Exception as exc:
-            print(f'Chat translation failed: {exc}')
-            result = prefix + '[ترجمه در دسترس نیست]'
-        try:
-            babase.pushcall(
-                lambda: _deliver_translated_message(window, result, original_handler),
-                from_other_thread=True
-            )
-        except Exception as exc:
-            print(f'Chat translation callback failed: {exc}')
-
-    threading.Thread(target=worker, daemon=True).start()
-
-
-def _deliver_translated_message(window, message, original_handler):
-    try:
-        root = getattr(window, '_root_widget', None)
-        if root is not None and root.exists():
-            original_handler(window, message)
-    except Exception as exc:
-        print(f'Chat display error: {exc}')
-
-
-def install_chat_translator_hook(party_module):
-    global _party_chat_original, _party_chat_hook_installed
-    if _party_chat_hook_installed:
-        return
-    original = party_module.PartyWindow.on_chat_message
-    _party_chat_original = original
-
-    def translated_on_chat_message(self, message):
-        if not chat_translate_enabled:
-            return original(self, message)
-        if bool(app.config.get('Chat Muted', False)):
-            return original(self, message)
-        _translate_chat_message_async(self, message, original)
-
-    party_module.PartyWindow.on_chat_message = translated_on_chat_message
-    _party_chat_hook_installed = True
-
-
-class ChatTranslatorWindow:
-    def __init__(self, source):
-        self.w = AR.cw(source=source, size=(300, 205), ps=AR.UIS() * 0.3)
-        AR.add_close_button(self.w, position=(270, 170))
-        tw(parent=self.w, text='Chat Translator', scale=0.9,
-           position=(150, 165), h_align='center', color=(0, 1, 1))
-        tw(parent=self.w, text='Translate English / Finglish to Persian',
-           scale=0.48, position=(150, 130), h_align='center', color=(0.9, 0.9, 1))
-        tw(parent=self.w, text='Only changes chat display on this device.',
-           scale=0.43, position=(150, 108), h_align='center', color=(0.8, 0.8, 0.8))
-        self.status = tw(parent=self.w,
-            text='Status: ON' if chat_translate_enabled else 'Status: OFF',
-            scale=0.7, position=(150, 75), h_align='center',
-            color=(0, 1, 0) if chat_translate_enabled else (1, 0.5, 0))
-        self.toggle_btn = bw(parent=self.w,
-            label='Turn OFF' if chat_translate_enabled else 'Turn ON',
-            size=(180, 32), position=(60, 25), on_activate_call=Call(self.toggle),
-            color=(0.7, 0.2, 0.2) if chat_translate_enabled else (0.2, 0.65, 0.25),
-            textcolor=(1, 1, 1), button_type='square', text_scale=0.7)
-
-    def toggle(self):
-        save_chat_translate_enabled(not chat_translate_enabled)
-        enabled = chat_translate_enabled
-        tw(self.status, text='Status: ON' if enabled else 'Status: OFF',
-           color=(0, 1, 0) if enabled else (1, 0.5, 0))
-        bw(self.toggle_btn, label='Turn OFF' if enabled else 'Turn ON',
-           color=(0.7, 0.2, 0.2) if enabled else (0.2, 0.65, 0.25))
-        bui.screenmessage('Chat Translator ON' if enabled else 'Chat Translator OFF',
-                          color=(0, 1, 0) if enabled else (1, 0.5, 0))
-        gs('dingSmall').play()
 
 _limits_cache = None
 _limits_cache_time = 0
@@ -464,7 +263,7 @@ _limits_cache_time = 0
 def _get_cached_limits():
     global _limits_cache, _limits_cache_time
     now = time.time()
-    if _limits_cache is None or (now - _limits_cache_time) > 2:
+    if _limits_cache is None or (now - _limits_cache_time) > 1.0:
         try:
             _limits_cache = get_limits()
             _limits_cache_time = now
@@ -508,48 +307,27 @@ class AR:
 
 def get_my_ids():
     global my_own_client_id, my_own_display_num, my_own_name
-    global my_own_display_name
     try:
         roster = get_roster()
         if not my_own_name:
             return None, None
         for entry in roster:
-            display = str(entry.get('display_string', '') or '')
+            display = entry.get('display_string', '')
             if display.endswith(my_own_name):
                 my_own_client_id = entry.get('client_id')
-                my_own_display_name = display
                 players = entry.get('players', [])
                 if players:
                     name_full = players[0].get('name_full', '')
-                    if name_full and ' ' in name_full:
-                        try:
-                            my_own_display_num = int(name_full.split(' ')[0])
-                        except Exception:
-                            my_own_display_num = None
+                    m = re.match(r'^\s*(\d+)', name_full)
+                    if m:
+                        my_own_display_num = int(m.group(1))
+                    else:
+                        my_own_display_num = None
                 return my_own_client_id, my_own_display_num
         return None, None
     except Exception as e:
         print(f"Error getting IDs: {e}")
         return None, None
-
-
-def is_own_chat_message(message):
-    """True only when a chat line is explicitly attributed to this account."""
-    global my_own_name, my_own_display_name
-    try:
-        if ': ' not in message:
-            return False
-        sender = message.split(': ', 1)[0].strip().casefold()
-        if not sender:
-            return False
-        if not my_own_display_name:
-            get_my_ids()
-        accepted = {str(x).strip().casefold() for x in
-                    (my_own_name, my_own_display_name) if x}
-        return sender in accepted
-    except Exception:
-        return False
-
 
 
 def safe_chat_send(message):
@@ -559,6 +337,261 @@ def safe_chat_send(message):
     except Exception as e:
         print(f"Chat send error: {e}")
         return False
+
+
+def _chat_delta(current, previous):
+    """Return newly appended chat lines, including rolling chat buffers."""
+    current = list(current or [])
+    previous = list(previous or [])
+    if not current:
+        return []
+    if not previous:
+        return current[:]
+    if current == previous:
+        return []
+    if len(current) >= len(previous) and current[:len(previous)] == previous:
+        return current[len(previous):]
+    limit = min(len(previous), len(current))
+    for size in range(limit, 0, -1):
+        if previous[-size:] == current[:size]:
+            return current[size:]
+    return current[-1:]
+
+
+# ---------------------------------------------------------------------------
+# Incoming chat translation. Original chat and server messages are untouched.
+# Translations are displayed locally on this device only.
+# ---------------------------------------------------------------------------
+TRANSLATE_CONFIG_KEY = 'mahyar_translate_enabled'
+TRANSLATE_LANGUAGE_KEY = 'mahyar_translate_target_language'
+translate_enabled = bool(app.config.get(TRANSLATE_CONFIG_KEY, False))
+translate_target_language = str(app.config.get(TRANSLATE_LANGUAGE_KEY, 'fa') or 'fa')
+_translate_lock = threading.Lock()
+_translate_queue = queue.Queue()
+_translate_worker_active = False
+_translate_seen = set()
+_translate_seen_order = []
+_translate_cache = {}
+
+
+TRANSLATE_LANGUAGES = [
+    ('Afrikaans', 'af'), ('Albanian', 'sq'), ('Amharic', 'am'), ('Arabic', 'ar'),
+    ('Armenian', 'hy'), ('Azerbaijani', 'az'), ('Basque', 'eu'), ('Belarusian', 'be'),
+    ('Bengali', 'bn'), ('Bosnian', 'bs'), ('Bulgarian', 'bg'), ('Burmese', 'my'),
+    ('Catalan', 'ca'), ('Cebuano', 'ceb'), ('Chinese (Simplified)', 'zh-CN'),
+    ('Chinese (Traditional)', 'zh-TW'), ('Corsican', 'co'), ('Croatian', 'hr'),
+    ('Czech', 'cs'), ('Danish', 'da'), ('Dutch', 'nl'), ('English', 'en'),
+    ('Esperanto', 'eo'), ('Estonian', 'et'), ('Filipino', 'tl'), ('Finnish', 'fi'),
+    ('French', 'fr'), ('Frisian', 'fy'), ('Galician', 'gl'), ('Georgian', 'ka'),
+    ('German', 'de'), ('Greek', 'el'), ('Gujarati', 'gu'), ('Haitian Creole', 'ht'),
+    ('Hausa', 'ha'), ('Hawaiian', 'haw'), ('Hebrew', 'iw'), ('Hindi', 'hi'),
+    ('Hmong', 'hmn'), ('Hungarian', 'hu'), ('Icelandic', 'is'), ('Igbo', 'ig'),
+    ('Indonesian', 'id'), ('Irish', 'ga'), ('Italian', 'it'), ('Japanese', 'ja'),
+    ('Javanese', 'jw'), ('Kannada', 'kn'), ('Kazakh', 'kk'), ('Khmer', 'km'),
+    ('Korean', 'ko'), ('Kurdish', 'ku'), ('Kyrgyz', 'ky'), ('Lao', 'lo'),
+    ('Latin', 'la'), ('Latvian', 'lv'), ('Lithuanian', 'lt'), ('Luxembourgish', 'lb'),
+    ('Macedonian', 'mk'), ('Malagasy', 'mg'), ('Malay', 'ms'), ('Malayalam', 'ml'),
+    ('Maltese', 'mt'), ('Maori', 'mi'), ('Marathi', 'mr'), ('Mongolian', 'mn'),
+    ('Nepali', 'ne'), ('Norwegian', 'no'), ('Pashto', 'ps'), ('Persian', 'fa'),
+    ('Polish', 'pl'), ('Portuguese', 'pt'), ('Punjabi', 'pa'), ('Romanian', 'ro'),
+    ('Russian', 'ru'), ('Samoan', 'sm'), ('Serbian', 'sr'), ('Sesotho', 'st'),
+    ('Sinhala', 'si'), ('Slovak', 'sk'), ('Slovenian', 'sl'), ('Somali', 'so'),
+    ('Spanish', 'es'), ('Sundanese', 'su'), ('Swahili', 'sw'), ('Swedish', 'sv'),
+    ('Tamil', 'ta'), ('Telugu', 'te'), ('Thai', 'th'), ('Turkish', 'tr'),
+    ('Ukrainian', 'uk'), ('Urdu', 'ur'), ('Uzbek', 'uz'), ('Vietnamese', 'vi'),
+    ('Welsh', 'cy'), ('Xhosa', 'xh'), ('Yiddish', 'yi'), ('Yoruba', 'yo'),
+    ('Zulu', 'zu')
+]
+
+
+
+def _translate_to_language(message):
+    target = translate_target_language or 'fa'
+    query = urllib.parse.urlencode({
+        'client': 'gtx', 'sl': 'auto', 'tl': target, 'dt': 't', 'q': message
+    })
+    url = 'https://translate.googleapis.com/translate_a/single?' + query
+    request = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        data = json.loads(response.read().decode('utf-8'))
+    translated = ''.join(part[0] for part in data[0] if part and part[0])
+    return translated.strip() or message
+
+
+def _translate_display_local(sender, original, translated, widget=None):
+    try:
+        if not translated or translated.strip() == original.strip():
+            return
+        label = (str(sender).strip() + ': ') if sender else ''
+        display_text = label + translated
+        if widget is not None:
+            try:
+                if widget.exists():
+                    bui.textwidget(edit=widget, text=display_text)
+                    return
+            except Exception:
+                pass
+        # Fallback is local-only; this does not send anything to the server.
+        try:
+            push('ترجمه: ' + display_text, color=(0.45, 1.0, 0.78), top=True)
+        except TypeError:
+            push('ترجمه: ' + display_text, color=(0.45, 1.0, 0.78))
+    except Exception as exc:
+        print('Local translate display error: %s' % exc)
+
+
+def _translate_worker_loop():
+    global _translate_worker_active
+    while True:
+        try:
+            sender, original, widget = _translate_queue.get_nowait()
+        except queue.Empty:
+            with _translate_lock:
+                if _translate_queue.empty():
+                    _translate_worker_active = False
+                    return
+            continue
+        try:
+            key = (translate_target_language, original)
+            translated = _translate_cache.get(key)
+            if translated is None:
+                try:
+                    translated = _translate_to_language(original)
+                except Exception as exc:
+                    print('Incoming chat translate failed: %s' % exc)
+                    translated = ''
+                if translated:
+                    _translate_cache[key] = translated
+                    if len(_translate_cache) > 250:
+                        _translate_cache.pop(next(iter(_translate_cache)))
+            if translated:
+                import babase as _translate_babase
+                _translate_babase.pushcall(
+                    lambda s=sender, o=original, t=translated, w=widget:
+                        _translate_display_local(s, o, t, w),
+                    from_other_thread=True)
+        except Exception as exc:
+            print('Translate worker error: %s' % exc)
+        finally:
+            _translate_queue.task_done()
+
+
+def _queue_incoming_translation(message, widget=None):
+    global _translate_worker_active
+    if not translate_enabled or not isinstance(message, str) or not message.strip():
+        return
+    sender = ''
+    content = message.strip()
+    if ': ' in content:
+        sender, content = content.split(': ', 1)
+        sender = sender.strip()
+    if re.search(r'[\u0600-\u06FF]', content) or not re.search(r'[A-Za-z]', content):
+        return
+    fingerprint = (sender.casefold(), content)
+    with _translate_lock:
+        if fingerprint in _translate_seen:
+            return
+        _translate_seen.add(fingerprint)
+        _translate_seen_order.append(fingerprint)
+        if len(_translate_seen_order) > 400:
+            expired = _translate_seen_order.pop(0)
+            _translate_seen.discard(expired)
+        _translate_queue.put((sender, content, widget))
+        should_start = not _translate_worker_active
+        if should_start:
+            _translate_worker_active = True
+    if should_start:
+        try:
+            threading.Thread(target=_translate_worker_loop, daemon=True).start()
+        except Exception as exc:
+            print('Translate worker start error: %s' % exc)
+            with _translate_lock:
+                _translate_worker_active = False
+
+
+def _set_translate_enabled(value):
+    global translate_enabled
+    translate_enabled = bool(value)
+    try:
+        app.config[TRANSLATE_CONFIG_KEY] = translate_enabled
+        app.config.commit()
+    except Exception:
+        pass
+    push('ترجمه محلی روشن شد' if translate_enabled else 'ترجمه محلی خاموش شد',
+         color=(0.25, 1.0, 0.4) if translate_enabled else (1.0, 0.55, 0.25))
+
+
+def _set_translate_language(code):
+    global translate_target_language
+    translate_target_language = str(code or 'fa')
+    try:
+        app.config[TRANSLATE_LANGUAGE_KEY] = translate_target_language
+        app.config.commit()
+    except Exception:
+        pass
+    name = next((n for n, c in TRANSLATE_LANGUAGES if c == translate_target_language), translate_target_language)
+    push('زبان ترجمه: ' + name, color=(0.3, 0.9, 1.0))
+
+
+
+
+class TranslateLanguageWindow:
+    def __init__(self, source):
+        self.w = AR.cw(source=source, size=(330, 430), ps=AR.UIS() * 0.3)
+        AR.add_close_button(self.w, position=(300, 395))
+        tw(parent=self.w, text='SELECT LANGUAGE', scale=0.85,
+           position=(165, 395), h_align='center', color=(1, 0.45, 0.78))
+        self.scroll = sw(parent=self.w, size=(290, 350), position=(20, 25))
+        self.container = cw(parent=self.scroll, size=(280, len(TRANSLATE_LANGUAGES) * 34), background=False)
+        total_h = len(TRANSLATE_LANGUAGES) * 34
+        for index, (name, code) in enumerate(TRANSLATE_LANGUAGES):
+            y = total_h - (index + 1) * 34
+            selected = code == translate_target_language
+            bw(parent=self.container, label=(('✓ ' if selected else '') + name),
+               size=(270, 30), position=(5, y),
+               on_activate_call=Call(self.choose, code),
+               color=(0.35, 0.18, 0.35) if selected else (0.16, 0.19, 0.27),
+               textcolor=(1, 1, 1), button_type='square', text_scale=0.58)
+        gs('swish').play()
+
+    def choose(self, code):
+        _set_translate_language(code)
+        AR.swish(self.w)
+
+
+class TranslateWindow:
+    def __init__(self, source):
+        self.w = AR.cw(source=source, size=(310, 225), ps=AR.UIS() * 0.3)
+        AR.add_close_button(self.w, position=(280, 190))
+        tw(parent=self.w, text='TRANSLATE', scale=0.9,
+           position=(155, 190), h_align='center', color=(1, 0.45, 0.78))
+        tw(parent=self.w, text='Choose target language:', scale=0.53,
+           position=(155, 157), h_align='center', color=(0.88, 0.82, 0.92))
+        self.language_btn = bw(
+            parent=self.w, label=self._language_label(), size=(250, 35),
+            position=(30, 112), on_activate_call=Call(self.open_languages),
+            color=(0.28, 0.22, 0.42), textcolor=(1, 1, 1),
+            button_type='square', text_scale=0.65)
+        self.toggle_btn = bw(
+            parent=self.w, label='ON' if translate_enabled else 'OFF',
+            size=(250, 42), position=(30, 48),
+            on_activate_call=Call(self.toggle),
+            color=(0.12, 0.62, 0.25) if translate_enabled else (0.62, 0.16, 0.22),
+            textcolor=(1, 1, 1), button_type='square', text_scale=0.85)
+        gs('swish').play()
+
+    def _language_label(self):
+        name = next((n for n, c in TRANSLATE_LANGUAGES if c == translate_target_language), 'Persian')
+        return 'Language: ' + name
+
+    def open_languages(self):
+        TranslateLanguageWindow(self.w)
+
+    def toggle(self):
+        _set_translate_enabled(not translate_enabled)
+        bw(self.toggle_btn, label='ON' if translate_enabled else 'OFF',
+           color=(0.12, 0.62, 0.25) if translate_enabled else (0.62, 0.16, 0.22))
+        gs('dingSmall').play()
 
 
 original_connect_to_party = original_connect
@@ -582,10 +615,10 @@ def check_auto_reply(msg):
         if ': ' in msg:
             parts = msg.split(': ', 1)
             sender = parts[0].strip(); content = parts[1].strip()
-        if not is_own_chat_message(msg):
-            return False
+        if sender and my_own_name:
+            if sender == my_own_name: return False
 
-        content_stripped = content.strip().casefold()
+        content_stripped = content.strip().lower()
 
         for keyword, response in get_auto_replies().items():
             kw_lower = keyword.lower().strip()
@@ -936,7 +969,9 @@ class ReactionEditorWindow:
     def build_grid(s):
         current_reactions = get_reactions()
         current_cooldowns = get_cooldowns()
-        for child in s.container.get_children(): child.delete()
+        for child in s.container.get_children():
+            try: child.delete()
+            except Exception: pass
         s.item_buttons.clear()
         items = list(current_reactions.items())
         row_height = 30
@@ -962,8 +997,9 @@ class ReactionEditorWindow:
         if trigger in current_reactions: del current_reactions[trigger]
         if trigger in current_cooldowns: del current_cooldowns[trigger]
         save_reactions(current_reactions); save_cooldowns(current_cooldowns)
-        bui.screenmessage(f'Deleted: %{trigger}', color=(1, 0.5, 0)); gs('dingSmallLow').play()
+        # Re-read persisted config; deleted defaults must not be reinserted.
         s.build_grid()
+        bui.screenmessage(f'Deleted: %{trigger}', color=(1, 0.5, 0)); gs('dingSmallLow').play()
     def reset_all(s):
         save_reactions(dict(DEFAULT_REACTIONS))
         save_cooldowns(dict(DEFAULT_COOLDOWNS))
@@ -1020,7 +1056,7 @@ class AddAutoReplyWindow:
         s.w = AR.cw(source=source, size=(260, 210), ps=AR.UIS() * 0.3)
         AR.add_close_button(s.w, position=(230, 175))
         tw(parent=s.w, text='Add Auto Reply', scale=0.8, position=(130, 170), h_align='center', color=(1, 1, 0))
-        tw(parent=s.w, text='Exact message:', scale=0.5, position=(130, 142), h_align='center', color=(1, 1, 1))
+        tw(parent=s.w, text='When contains:', scale=0.5, position=(130, 142), h_align='center', color=(1, 1, 1))
         s.keyword_input = tw(parent=s.w, text='', editable=True, scale=0.8, position=(25, 112), size=(210, 28), h_align='center', color=(0.9, 0.9, 0.9))
         tw(parent=s.w, text='Reply:', scale=0.5, position=(130, 85), h_align='center', color=(1, 1, 1))
         s.response_input = tw(parent=s.w, text='', editable=True, scale=0.8, position=(25, 55), size=(210, 28), h_align='center', color=(0.9, 0.9, 0.9))
@@ -1209,16 +1245,16 @@ class ReconnectWindow:
 
 class AutoBuyerWindow:
     def __init__(s, source):
-        s.w = AR.cw(source=source, size=(340, 410), ps=AR.UIS() * 0.3)
-        AR.add_close_button(s.w, position=(310, 375))
-        tw(parent=s.w, text='Auto Buyer', scale=0.95, position=(170, 370), h_align='center', color=(0, 1, 1))
+        s.w = AR.cw(source=source, size=(340, 360), ps=AR.UIS() * 0.3)
+        AR.add_close_button(s.w, position=(310, 325))
+        tw(parent=s.w, text='Auto Buyer', scale=0.95, position=(170, 320), h_align='center', color=(0, 1, 1))
         status = "ON" if auto_buyer_enabled else "OFF"
         status_color = (0, 1, 0) if auto_buyer_enabled else (1, 0, 0)
-        s.status_text = tw(parent=s.w, text=f'Status: {status}', position=(170, 332), h_align='center', scale=0.7, color=status_color)
-        s.toggle_btn = bw(parent=s.w, label='Turn OFF' if auto_buyer_enabled else 'Turn ON', size=(120, 26), position=(20, 298), on_activate_call=Call(s.toggle), color=(0.7, 0.2, 0.2) if auto_buyer_enabled else (0.2, 0.7, 0.2), textcolor=(1, 1, 1), button_type='square', text_scale=0.65)
-        bw(parent=s.w, label='Reset', size=(120, 26), position=(160, 298), on_activate_call=Call(s.reset_all), color=(0.7, 0.3, 0.2), textcolor=(1, 1, 1), button_type='square', text_scale=0.6)
-        tw(parent=s.w, text='Item Limits', position=(170, 268), h_align='center', scale=0.5, color=(1, 1, 0.8))
-        s.scroll = sw(parent=s.w, size=(300, 210), position=(20, 40))
+        s.status_text = tw(parent=s.w, text=f'Status: {status}', position=(170, 290), h_align='center', scale=0.7, color=status_color)
+        s.toggle_btn = bw(parent=s.w, label='Turn OFF' if auto_buyer_enabled else 'Turn ON', size=(120, 26), position=(20, 258), on_activate_call=Call(s.toggle), color=(0.7, 0.2, 0.2) if auto_buyer_enabled else (0.2, 0.7, 0.2), textcolor=(1, 1, 1), button_type='square', text_scale=0.65)
+        bw(parent=s.w, label='Reset', size=(120, 26), position=(160, 258), on_activate_call=Call(s.reset_all), color=(0.7, 0.3, 0.2), textcolor=(1, 1, 1), button_type='square', text_scale=0.6)
+        tw(parent=s.w, text='Item Limits', position=(170, 232), h_align='center', scale=0.5, color=(1, 1, 0.8))
+        s.scroll = sw(parent=s.w, size=(300, 180), position=(20, 40))
         s.container = cw(parent=s.scroll, size=(280, 700), background=False)
         s.item_buttons = {}
         s.build_grid()
@@ -1299,220 +1335,41 @@ class EditLimitsWindow:
         AR.swish(s.w)
 
 
-class PingWindow:
-    def __init__(s, source):
-        s.w = AR.cw(source=source, size=(320, 380), ps=AR.UIS() * 0.3)
-        AR.add_close_button(s.w, position=(290, 345))
-
-        tw(parent=s.w, text='Server Ping', scale=1.0, position=(160, 340),
-           h_align='center', color=(0, 1, 1))
-
-        s.ping_text = tw(parent=s.w, text='-- ms', scale=2.0, position=(160, 280),
-                         h_align='center', color=(1, 1, 0))
-
-        s.status_text = tw(parent=s.w, text='Checking...', scale=0.6, position=(160, 245),
-                           h_align='center', color=(0.7, 1, 0.7))
-
-        s.ip_text = tw(parent=s.w, text='IP: --', scale=0.55, position=(160, 215),
-                       h_align='center', color=(0.8, 0.8, 1))
-
-        s.port_text = tw(parent=s.w, text='Port: --', scale=0.55, position=(160, 195),
-                         h_align='center', color=(0.8, 0.8, 1))
-
-        s.count_text = tw(parent=s.w, text='Pings sent: 0', scale=0.5, position=(160, 165),
-                          h_align='center', color=(0.7, 0.7, 1))
-
-        s.best_text = tw(parent=s.w, text='Best: --   Worst: --', scale=0.5, position=(160, 145),
-                         h_align='center', color=(0.7, 0.9, 0.7))
-
-        bw(parent=s.w, label='Refresh Now', size=(140, 35), position=(20, 90),
-           on_activate_call=s.update_ping,
-           color=(0.3, 0.6, 0.3), textcolor=(1, 1, 1),
-           button_type='square', text_scale=0.7)
-
-        bw(parent=s.w, label='Send to Chat', size=(140, 35), position=(160, 90),
-           on_activate_call=s.send_ping_to_chat,
-           color=(0.3, 0.5, 0.8), textcolor=(1, 1, 1),
-           button_type='square', text_scale=0.7)
-
-        bw(parent=s.w, label='Reset Stats', size=(280, 30), position=(20, 45),
-           on_activate_call=s.reset_stats,
-           color=(0.7, 0.3, 0.2), textcolor=(1, 1, 1),
-           button_type='square', text_scale=0.7)
-
-        tw(parent=s.w, text='Auto updates every 1s', scale=0.4, position=(160, 15),
-           h_align='center', color=(0.6, 0.6, 0.8))
-
-        s.ping_count = 0
-        s.best_ping = None
-        s.worst_ping = None
-        s.current_ping = None
-        s.timer = None
-
-        s.update_ping()
-        gs('swish').play()
-
-    def update_ping(s):
-        try:
-            conn = get_connection_info()
-            if not conn:
-                tw(s.ping_text, text='No Server', color=(1, 0.5, 0))
-                tw(s.status_text, text='Not connected', color=(1, 0.5, 0))
-                tw(s.ip_text, text='IP: --')
-                tw(s.port_text, text='Port: --')
-                s._schedule_next()
-                return
-
-            ip = getattr(conn, 'address', None)
-            port = getattr(conn, 'port', None)
-
-            if not ip or not port:
-                tw(s.ping_text, text='N/A', color=(1, 0.5, 0))
-                s._schedule_next()
-                return
-
-            tw(s.ip_text, text=f'IP: {ip}')
-            tw(s.port_text, text=f'Port: {port}')
-
-            ping_ms = s._measure_ping(ip, int(port))
-
-            if ping_ms is None:
-                tw(s.ping_text, text='TIMEOUT', color=(1, 0, 0))
-                tw(s.status_text, text='No response', color=(1, 0.5, 0))
-                s._schedule_next()
-                return
-
-            s.current_ping = ping_ms
-            s.ping_count += 1
-
-            if s.best_ping is None or ping_ms < s.best_ping:
-                s.best_ping = ping_ms
-            if s.worst_ping is None or ping_ms > s.worst_ping:
-                s.worst_ping = ping_ms
-
-            ping_int = int(ping_ms)
-            tw(s.ping_text, text=f'{ping_int} ms')
-
-            if ping_int < 100:
-                color = (0, 1, 0)
-                status = 'Excellent'
-            elif ping_int < 200:
-                color = (0.5, 1, 0)
-                status = 'Good'
-            elif ping_int < 400:
-                color = (1, 1, 0)
-                status = 'Average'
-            elif ping_int < 800:
-                color = (1, 0.5, 0)
-                status = 'Poor'
-            else:
-                color = (1, 0, 0)
-                status = 'Bad'
-
-            tw(s.ping_text, color=color)
-            tw(s.status_text, text=status, color=color)
-            tw(s.count_text, text=f'Pings sent: {s.ping_count}')
-            tw(s.best_text, text=f'Best: {int(s.best_ping)}   Worst: {int(s.worst_ping)}')
-
-        except Exception as e:
-            print(f"Ping update error: {e}")
-            tw(s.ping_text, text='Error', color=(1, 0, 0))
-
-        s._schedule_next()
-
-    def _measure_ping(s, ip, port):
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(2.0)
-            start = time.time()
-            try:
-                sock.connect((ip, port))
-                latency = (time.time() - start) * 1000
-                return latency
-            except:
-                return None
-            finally:
-                try: sock.close()
-                except: pass
-        except:
-            return None
-
-    def _schedule_next(s):
-        try:
-            if s.timer:
-                try: s.timer.cancel()
-                except: pass
-            s.timer = teck(1.0, s.update_ping)
-        except: pass
-
-    def send_ping_to_chat(s):
-        try:
-            if s.current_ping is not None:
-                safe_chat_send(f'Ping: {int(s.current_ping)} ms')
-                bui.screenmessage('Ping sent to chat', color=(0, 1, 0))
-                gs('dingSmall').play()
-            else:
-                AR.err('No ping data yet!')
-        except Exception as e:
-            AR.err(f'Error: {e}')
-
-    def reset_stats(s):
-        s.ping_count = 0
-        s.best_ping = None
-        s.worst_ping = None
-        tw(s.count_text, text='Pings sent: 0')
-        tw(s.best_text, text='Best: --   Worst: --')
-        bui.screenmessage('Stats reset', color=(0, 1, 1))
-        gs('dingSmallHigh').play()
-
-
 class FilterWindow:
     def __init__(s, source):
-        s.w = AR.cw(source=source, size=(340, 420), ps=AR.UIS() * 0.3)
-        AR.add_close_button(s.w, position=(310, 385))
+        s.w = AR.cw(source=source, size=(340, 280), ps=AR.UIS() * 0.3)
+        AR.add_close_button(s.w, position=(310, 245))
 
-        tw(parent=s.w, text='Word Filter', scale=1.0, position=(170, 380),
+        tw(parent=s.w, text='Word Filter', scale=1.0, position=(170, 240),
            h_align='center', color=(0, 1, 1))
 
         s.status_text = tw(parent=s.w, text='Filter: ON' if filter_enabled else 'Filter: OFF',
-                           scale=0.6, position=(170, 355),
+                           scale=0.6, position=(170, 218),
                            h_align='center',
                            color=(0, 1, 0) if filter_enabled else (1, 0.5, 0))
 
-        tw(parent=s.w, text='Banned Words:', scale=0.55, position=(170, 330),
+        tw(parent=s.w, text='Banned Words:', scale=0.55, position=(170, 195),
            h_align='center', color=(1, 1, 1))
 
-        s.scroll = sw(parent=s.w, size=(300, 180), position=(20, 140))
+        s.scroll = sw(parent=s.w, size=(300, 140), position=(20, 40))
         s.container = cw(parent=s.scroll, size=(280, 400), background=False)
         s.item_buttons = []
         s.build_grid()
 
-        bw(parent=s.w, label='+ Add', size=(90, 30), position=(20, 95),
+        bw(parent=s.w, label='+ Add', size=(90, 28), position=(20, 5),
            on_activate_call=s.add_word,
            color=(0.2, 0.7, 0.3), textcolor=(1, 1, 1),
            button_type='square', text_scale=0.7)
 
-        bw(parent=s.w, label='Clear All', size=(90, 30), position=(125, 95),
+        bw(parent=s.w, label='Clear All', size=(90, 28), position=(125, 5),
            on_activate_call=s.clear_all,
            color=(0.7, 0.3, 0.2), textcolor=(1, 1, 1),
            button_type='square', text_scale=0.7)
 
-        s.toggle_btn = bw(parent=s.w, label='ON' if filter_enabled else 'OFF', size=(90, 30), position=(230, 95),
+        s.toggle_btn = bw(parent=s.w, label='ON' if filter_enabled else 'OFF', size=(90, 28), position=(230, 5),
                           on_activate_call=s.toggle,
                           color=(0.2, 0.7, 0.2) if filter_enabled else (0.7, 0.2, 0.2),
                           textcolor=(1, 1, 1), button_type='square', text_scale=0.75)
-
-        tw(parent=s.w, text='Reply:', scale=0.55, position=(170, 65),
-           h_align='center', color=(1, 1, 1))
-
-        s.reply_input = tw(parent=s.w, text=get_filter_reply(), editable=True,
-                           scale=0.8, position=(30, 30), size=(280, 28),
-                           h_align='center', color=(0.9, 0.9, 0.9))
-
-        bw(parent=s.w, label='Save Reply', size=(120, 28), position=(110, -5),
-           on_activate_call=s.save_reply,
-           color=(0.3, 0.5, 0.8), textcolor=(1, 1, 1),
-           button_type='square', text_scale=0.65)
 
         gs('swish').play()
 
@@ -1597,17 +1454,11 @@ class FilterWindow:
             tw(s.status_text, text='Filter: OFF', color=(1, 0.5, 0))
         gs('dingSmall').play()
 
-    def save_reply(s):
-        value = tw(query=s.reply_input).strip()
-        save_filter_reply(value if value else 'u')
-        bui.screenmessage(f'Reply set: {value}', color=(0, 1, 0))
-        gs('dingSmallHigh').play()
-
 
 class EditPlaceWindow:
     def __init__(s, source, mods_button):
         s.mods_button = mods_button
-        s.step = 5
+        s.step = 10
 
         try:
             pos = mods_button.get_position()
@@ -1692,8 +1543,8 @@ class EditPlaceWindow:
 
     def apply_position(s):
         try:
-            max_x = max(0, s.parent_w - 85)
-            max_y = max(0, s.parent_h - 25)
+            max_x = max(0, s.parent_w - 90)
+            max_y = max(0, s.parent_h - 35)
             if s.current_x < 0: s.current_x = 0
             if s.current_y < 0: s.current_y = 0
             if s.current_x > max_x: s.current_x = max_x
@@ -1713,217 +1564,376 @@ class EditPlaceWindow:
         except:
             default_x, default_y = 0, 0
 
+        # Restore a visible default position and persist it for the next launch.
+        default_x = max(0, min(float(default_x), max(0.0, s.parent_w - 90.0)))
+        default_y = max(0, min(float(default_y), max(0.0, s.parent_h - 35.0)))
         s.current_x, s.current_y = float(default_x), float(default_y)
+        try:
+            if not s.mods_button or not s.mods_button.exists():
+                bui.screenmessage('Reopen the Party window to restore Mods.', color=(1, 0.6, 0))
+                return
+        except Exception:
+            pass
         s.apply_position()
 
-        bui.screenmessage('Reset!', color=(0, 1, 1))
+        bui.screenmessage('Mods position restored!', color=(0, 1, 1))
         gs('dingSmallHigh').play()
 
 
-class RadarCommandWindow:
-    """Set the one chat command to run when a saved account joins."""
-    def __init__(s, source, account_id, player_name, parent_window=None):
-        s.account_id = str(account_id)
-        s.player_name = str(player_name)
-        s.parent_window = parent_window
-        saved = get_radar_players().get(s.account_id, {})
-        command = str(saved.get('command', 'k'))
-        s.w = AR.cw(source=source, size=(290, 205), ps=AR.UIS() * 0.3)
-        AR.add_close_button(s.w, position=(260, 170))
-        tw(parent=s.w, text='Radar Command', scale=0.85,
-           position=(145, 165), h_align='center', color=(0, 1, 1))
-        tw(parent=s.w, text=s.player_name[:28], scale=0.55,
-           position=(145, 137), h_align='center', color=(1, 1, 1))
-        tw(parent=s.w, text='Command code (example: k)', scale=0.5,
-           position=(145, 105), h_align='center', color=(0.8, 0.8, 1))
-        s.command_input = tw(parent=s.w, text=command, editable=True,
-           scale=0.85, position=(35, 70), size=(220, 28),
-           h_align='center', color=(0.9, 0.9, 0.9))
-        bw(parent=s.w, label='Save', size=(110, 30), position=(90, 20),
-           on_activate_call=Call(s.save), color=(0.2, 0.7, 0.3),
-           textcolor=(1, 1, 1), button_type='square', text_scale=0.7)
-        gs('swish').play()
+class _RankingTableParser(HTMLParser):
+    """Extract rows from the RankingReset page without depending on its styling."""
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self._row = None
+        self._cell = None
 
-    def save(s):
-        command = tw(query=s.command_input).strip().lstrip('%').strip()
-        if not re.fullmatch(r'[A-Za-z0-9_]{1,24}', command):
-            AR.err('Use 1-24 letters, numbers or underscore!')
-            return
-        players = get_radar_players()
-        players[s.account_id] = {
-            'name': s.player_name[:64],
-            'command': command,
-        }
-        save_radar_players(players)
-        bui.screenmessage('Radar player saved!', color=(0, 1, 0))
-        gs('dingSmallHigh').play()
-        if s.parent_window:
-            s.parent_window.build_lists()
-        AR.swish(s.w)
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag == 'tr':
+            self._row = []
+        elif tag in ('td', 'th') and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ('td', 'th') and self._cell is not None:
+            value = ' '.join(''.join(self._cell).split())
+            self._row.append(value)
+            self._cell = None
+        elif tag == 'tr' and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
 
 
-class RadarWindow:
+class RankingWindow:
+    URL = 'https://bslife.ir/index.php?post=RankingReset'
+
     def __init__(s, source):
-        s.w = AR.cw(source=source, size=(390, 535), ps=AR.UIS() * 0.3)
-        AR.add_close_button(s.w, position=(360, 500))
-        tw(parent=s.w, text='Player Radar', scale=1.0,
-           position=(195, 500), h_align='center', color=(0, 1, 1))
-        tw(parent=s.w, text='ONLINE PLAYERS  •  Add by stable account ID',
-           scale=0.48, position=(195, 465), h_align='center', color=(1, 1, 0.8))
-        s.online_scroll = sw(parent=s.w, size=(350, 155), position=(20, 300))
-        s.online_container = cw(parent=s.online_scroll, size=(330, 160), background=False)
-        tw(parent=s.w, text='SAVED PLAYERS', scale=0.55,
-           position=(195, 280), h_align='center', color=(0.7, 1, 0.8))
-        s.saved_scroll = sw(parent=s.w, size=(350, 155), position=(20, 105))
-        s.saved_container = cw(parent=s.saved_scroll, size=(330, 160), background=False)
-        s.status_text = tw(parent=s.w,
-            text='Radar: ON' if radar_enabled else 'Radar: OFF',
-            scale=0.55, position=(195, 78), h_align='center',
-            color=(0, 1, 0) if radar_enabled else (1, 0.5, 0))
-        s.toggle_btn = bw(parent=s.w,
-            label='Turn OFF' if radar_enabled else 'Turn ON',
-            size=(140, 28), position=(55, 35),
-            on_activate_call=Call(s.toggle),
-            color=(0.7, 0.2, 0.2) if radar_enabled else (0.2, 0.7, 0.2),
-            textcolor=(1, 1, 1), button_type='square', text_scale=0.65)
-        bw(parent=s.w, label='Refresh', size=(110, 28), position=(220, 35),
-           on_activate_call=Call(s.build_lists), color=(0.25, 0.45, 0.7),
-           textcolor=(1, 1, 1), button_type='square', text_scale=0.65)
-        s.build_lists()
+        s.w = AR.cw(source=source, size=(390, 570), ps=AR.UIS() * 0.3)
+        AR.add_close_button(s.w, position=(360, 535))
+
+        tw(parent=s.w, text='SERVER RANKING', scale=0.95,
+           position=(195, 530), h_align='center', color=(0.35, 0.9, 1))
+        tw(parent=s.w, text='BSLIFE  •  RESET SCHEDULE',
+           scale=0.45, position=(195, 506), h_align='center',
+           color=(0.65, 0.75, 0.9))
+
+        s.status = tw(parent=s.w, text='Connecting to BSLIFE...',
+                      scale=0.55, position=(195, 480),
+                      h_align='center', color=(1, 0.82, 0.35))
+
+        s.scroll = sw(parent=s.w, size=(350, 410), position=(20, 55))
+        s.container = cw(parent=s.scroll, size=(330, 100), background=False)
+
+        s.rows = []
+        s.mode = 'list'
+        s.selected = None
+        s.countdown_text = None
+        s.countdown_timer_running = False
+        s.countdown_token = 0
+
+        s.back_btn = bw(
+            parent=s.w, label='BACK', size=(105, 28), position=(25, 12),
+            on_activate_call=Call(s.show_list),
+            color=(0.25, 0.32, 0.45), textcolor=(1, 1, 1),
+            button_type='square', text_scale=0.62
+        )
+        s.refresh_btn = bw(
+            parent=s.w, label='REFRESH', size=(105, 28), position=(260, 12),
+            on_activate_call=Call(s.refresh),
+            color=(0.12, 0.52, 0.58), textcolor=(1, 1, 1),
+            button_type='square', text_scale=0.62
+        )
+        bw(
+            parent=s.w, label='CLOSE', size=(105, 28), position=(142, 12),
+            on_activate_call=Call(AR.swish, t=s.w),
+            color=(0.45, 0.22, 0.28), textcolor=(1, 1, 1),
+            button_type='square', text_scale=0.62
+        )
+
+        s._update_footer_buttons()
+        s.refresh()
         gs('swish').play()
 
-    def build_lists(s):
-        for child in s.online_container.get_children():
-            child.delete()
-        for child in s.saved_container.get_children():
-            child.delete()
-
-        saved = get_radar_players()
-        online = []
+    def _update_footer_buttons(s):
         try:
-            for entry in get_roster() or []:
-                account_id = _roster_account_id(entry)
-                cid = _roster_client_id(entry)
-                name = _roster_player_name(entry)
-                # Show every roster player, even when the host does not expose
-                # a stable account identifier for that player.
-                online.append((account_id, name, cid))
+            bw(s.back_btn, color=(0.25, 0.32, 0.45) if s.mode == 'detail'
+               else (0.18, 0.25, 0.34))
+            bw(s.refresh_btn, label='REFRESH',
+               color=(0.12, 0.52, 0.58))
+        except Exception:
+            pass
+
+    def _clear_content(s):
+        try:
+            for child in s.container.get_children():
+                child.delete()
+        except Exception:
+            pass
+
+    def refresh(s):
+        s.mode = 'list'
+        s.selected = None
+        s._update_footer_buttons()
+        tw(s.status, text='Connecting to BSLIFE...', color=(1, 0.82, 0.35))
+        s._clear_content()
+        tw(parent=s.container, text='Loading server schedule...',
+           position=(165, 45), scale=0.58, h_align='center',
+           color=(0.8, 0.87, 1))
+        cw(s.container, size=(330, 100))
+
+        def fetch():
+            try:
+                request = urllib.request.Request(
+                    s.URL,
+                    headers={'User-Agent': 'Mozilla/5.0 (compatible; BSLifeRanking/1.0)'}
+                )
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    html = response.read().decode('utf-8', errors='replace')
+
+                parser = _RankingTableParser()
+                parser.feed(html)
+                rows = []
+                for row in parser.rows:
+                    if len(row) < 3:
+                        continue
+                    name, reset_time, reset_date = row[0], row[1], row[2]
+                    if name.lower() in ('نام سرور', 'server name'):
+                        continue
+                    if not name.strip():
+                        continue
+                    rows.append((name.strip(), reset_time.strip(), reset_date.strip()))
+
+                if not rows:
+                    raise ValueError('No server schedule rows were found.')
+
+                pushcall(lambda: s.show_rows(rows), from_other_thread=True)
+            except Exception as exc:
+                error = str(exc)
+                pushcall(lambda: s.show_error(error), from_other_thread=True)
+
+        threading.Thread(
+            target=fetch, name='BSLifeRankingFetch', daemon=True
+        ).start()
+
+    def show_error(s, error):
+        try:
+            if not s.w.exists():
+                return
+            s.mode = 'list'
+            s._clear_content()
+            cw(s.container, size=(330, 280))
+            tw(s.status, text='Unable to load server schedule',
+               color=(1, 0.38, 0.38))
+            cw(parent=s.container, size=(310, 135), position=(10, 120),
+               color=(0.18, 0.12, 0.17))
+            tw(parent=s.container, text='CONNECTION FAILED',
+               position=(165, 205), scale=0.72, h_align='center',
+               color=(1, 0.55, 0.55))
+            tw(parent=s.container,
+               text='Check your internet connection\nand press REFRESH.',
+               position=(165, 165), scale=0.53, h_align='center',
+               color=(0.85, 0.85, 0.9))
+            print('RankingReset error: ' + error)
+        except Exception:
+            pass
+
+    def show_rows(s, rows):
+        try:
+            if not s.w.exists():
+                return
+            s.rows = rows
+            s.show_list()
+            tw(s.status, text=f'{len(rows)} SERVERS  •  LIVE DATA',
+               color=(0.35, 1, 0.68))
+            gs('dingSmall').play()
         except Exception as exc:
-            print(f'Radar roster error: {exc}')
+            s.show_error(str(exc))
 
-        row_h = 42
-        online_h = max(160, len(online) * row_h + 10)
-        for i, (account_id, name, cid) in enumerate(online):
-            y = online_h - (i + 1) * row_h
-            cid_text = str(cid) if cid is not None else '?'
-            tw(parent=s.online_container,
-               text=f'{name[:21]}  |  CID {cid_text}', scale=0.43,
-               position=(5, y + 15), color=(0.9, 0.9, 0.9))
-            if account_id:
-                already = account_id in saved
-                tw(parent=s.online_container, text=account_id[:34], scale=0.31,
-                   position=(5, y + 1), color=(0.65, 0.75, 0.9))
-                bw(parent=s.online_container,
-                   label='Edit' if already else 'Add', size=(58, 28),
-                   position=(265, y + 5),
-                   on_activate_call=Call(s.open_player, account_id, name),
-                   color=(0.3, 0.5, 0.75) if already else (0.2, 0.65, 0.35),
-                   textcolor=(1, 1, 1), button_type='square', text_scale=0.55)
-            else:
-                tw(parent=s.online_container, text='Stable ID unavailable',
-                   scale=0.31, position=(5, y + 1), color=(1, 0.65, 0.4))
-        if not online:
-            tw(parent=s.online_container, text='No players online',
-               scale=0.48, position=(165, 75), h_align='center', color=(1, 0.7, 0.5))
-        cw(s.online_container, size=(330, online_h))
+    def _days_remaining_label(s, reset_date, reset_time):
+        match = re.search(r'(\d{4})-(\d{2})-(\d{2})', reset_date)
+        if not match:
+            return 'OPEN SERVER DETAILS'
+        try:
+            target_day = datetime.date(*map(int, match.groups()))
+            days = (target_day - datetime.date.today()).days
+            if days < 0:
+                return 'Passed'
+            if days == 0:
+                return 'Today'
+            if days == 1:
+                return '1 Day'
+            return f'{days} Days'
+        except Exception:
+            return 'OPEN SERVER DETAILS'
 
-        saved_items = list(saved.items())
-        saved_h = max(160, len(saved_items) * row_h + 10)
-        for i, (account_id, info) in enumerate(saved_items):
-            y = saved_h - (i + 1) * row_h
-            name = str(info.get('name', 'Unknown'))
-            command = str(info.get('command', 'k'))
-            tw(parent=s.saved_container,
-               text=f'{name[:18]}  |  %{command}', scale=0.43,
-               position=(5, y + 15), color=(0.9, 0.9, 0.9))
-            tw(parent=s.saved_container, text=str(account_id)[:34], scale=0.32,
-               position=(5, y + 1), color=(0.65, 0.75, 0.9))
-            bw(parent=s.saved_container, label='Edit', size=(48, 28),
-               position=(235, y + 5),
-               on_activate_call=Call(s.open_player, account_id, name),
-               color=(0.3, 0.5, 0.75), textcolor=(1, 1, 1),
-               button_type='square', text_scale=0.5)
-            bw(parent=s.saved_container, label='X', size=(30, 28),
-               position=(285, y + 5),
-               on_activate_call=Call(s.delete_player, account_id),
-               color=(0.7, 0.2, 0.2), textcolor=(1, 1, 1),
-               button_type='square', text_scale=0.55)
-        if not saved_items:
-            tw(parent=s.saved_container, text='No saved players yet',
-               scale=0.48, position=(165, 75), h_align='center', color=(1, 0.7, 0.5))
-        cw(s.saved_container, size=(330, saved_h))
-
-    def open_player(s, account_id, name):
-        RadarCommandWindow(s.w, account_id, name, parent_window=s)
-
-    def delete_player(s, account_id):
-        players = get_radar_players()
-        players.pop(account_id, None)
-        save_radar_players(players)
-        bui.screenmessage('Radar player removed', color=(1, 0.5, 0))
-        s.build_lists()
-
-    def toggle(s):
-        global radar_enabled, radar_seen_account_ids
-        radar_enabled = not radar_enabled
-        if radar_enabled:
-            # Re-check currently online saved players after the user enables radar.
-            radar_seen_account_ids = set()
-        save_radar_enabled(radar_enabled)
-        bw(s.toggle_btn, label='Turn OFF' if radar_enabled else 'Turn ON',
-           color=(0.7, 0.2, 0.2) if radar_enabled else (0.2, 0.7, 0.2))
-        tw(s.status_text, text='Radar: ON' if radar_enabled else 'Radar: OFF',
-           color=(0, 1, 0) if radar_enabled else (1, 0.5, 0))
-        gs('dingSmall').play()
-
-
-def radar_check():
-    """Run each saved player's configured command once per observed join."""
-    global radar_seen_account_ids
-    try:
-        roster = get_roster() or []
-        if not radar_enabled:
-            radar_seen_account_ids = {
-                account_id for account_id in
-                (_roster_account_id(entry) for entry in roster) if account_id
-            }
+    def show_list(s):
+        if not s.w.exists():
             return
-        saved = get_radar_players()
-        previous = set(radar_seen_account_ids)
-        present = set()
-        for entry in roster:
-            account_id = _roster_account_id(entry)
-            cid = _roster_client_id(entry)
-            if not account_id:
-                continue
-            info = saved.get(account_id)
-            if account_id in previous:
-                present.add(account_id)
-                continue
-            if not isinstance(info, dict):
-                present.add(account_id)
-                continue
-            command = str(info.get('command', '')).strip().lstrip('%')
-            if not re.fullmatch(r'[A-Za-z0-9_]{1,24}', command):
-                present.add(account_id)
-                continue
-            # Keep it pending if the command could not be sent; next scan retries.
-            if cid is not None and safe_chat_send(f'%{command} {cid}'):
-                present.add(account_id)
-                push(f"Radar: {info.get('name', 'Player')} joined", color=(0, 1, 1))
-        radar_seen_account_ids = present
-    except Exception as exc:
-        print(f'Radar check error: {exc}')
+        s.mode = 'list'
+        s.selected = None
+        s.countdown_timer_running = False
+        s.countdown_token += 1
+        s._update_footer_buttons()
+        s._clear_content()
+
+        if not s.rows:
+            tw(parent=s.container, text='No server data available.',
+               position=(165, 45), scale=0.58, h_align='center',
+               color=(0.85, 0.85, 0.9))
+            cw(s.container, size=(330, 100))
+            return
+
+        # Clean server cards: only show the server and days remaining.
+        row_h = 68
+        total_h = max(110, len(s.rows) * row_h + 12)
+        palette = [
+            (0.10, 0.27, 0.34),
+            (0.17, 0.23, 0.38),
+            (0.12, 0.31, 0.27),
+            (0.29, 0.20, 0.34),
+        ]
+        for i, row in enumerate(s.rows):
+            name, reset_time, reset_date = row
+            y = total_h - (i + 1) * row_h
+            remaining_label = s._days_remaining_label(reset_date, reset_time)
+            bw(
+                parent=s.container,
+                label=f'{name}\n{remaining_label}',
+                size=(316, 60), position=(7, y),
+                on_activate_call=Call(s.show_detail, i),
+                color=palette[i % len(palette)],
+                textcolor=(0.94, 0.97, 1),
+                button_type='square', text_scale=0.68
+            )
+        cw(s.container, size=(330, total_h))
+        tw(s.status, text=f'{len(s.rows)} SERVERS  •  SELECT A SERVER',
+           color=(0.35, 1, 0.68))
+
+    def show_detail(s, index):
+        if not s.w.exists() or index < 0 or index >= len(s.rows):
+            return
+        s.mode = 'detail'
+        s.selected = s.rows[index]
+        s._update_footer_buttons()
+        s._clear_content()
+        cw(s.container, size=(330, 390))
+
+        name, reset_time, reset_date = s.selected
+        cw(parent=s.container, size=(310, 330), position=(10, 35),
+           color=(0.09, 0.16, 0.25))
+        tw(parent=s.container, text='SERVER DETAILS',
+           position=(165, 335), scale=0.55, h_align='center',
+           color=(0.35, 0.92, 1))
+        tw(parent=s.container, text=name,
+           position=(165, 285), scale=0.88, h_align='center',
+           color=(0.95, 0.96, 1), maxwidth=285)
+        tw(parent=s.container, text='RANKING RESET',
+           position=(165, 240), scale=0.48, h_align='center',
+           color=(0.65, 0.75, 0.9))
+        tw(parent=s.container, text='RESET DATE',
+           position=(165, 195), scale=0.43, h_align='center',
+           color=(0.6, 0.75, 0.9))
+        tw(parent=s.container, text=reset_date,
+           position=(165, 170), scale=0.72, h_align='center',
+           color=(1, 0.78, 0.34))
+        tw(parent=s.container, text='SCHEDULED TIME',
+           position=(165, 125), scale=0.43, h_align='center',
+           color=(0.6, 0.75, 0.9))
+        tw(parent=s.container, text=reset_time,
+           position=(165, 100), scale=0.65, h_align='center',
+           color=(0.9, 0.94, 1), maxwidth=285)
+        s.countdown_text = tw(
+            parent=s.container, text='Calculating countdown...',
+            position=(165, 55), scale=0.58, h_align='center',
+            color=(0.35, 1, 0.68), maxwidth=290
+        )
+        tw(s.status, text='SELECTED SERVER',
+           color=(0.35, 1, 0.68))
+        s.countdown_token += 1
+        s.countdown_timer_running = True
+        s.update_countdown(s.countdown_token)
+
+    def update_countdown(s, token=None):
+        if token is None:
+            token = s.countdown_token
+        if (not s.countdown_timer_running or s.mode != 'detail'
+                or token != s.countdown_token):
+            return
+        try:
+            if not s.w.exists() or s.selected is None:
+                s.countdown_timer_running = False
+                return
+
+            _name, reset_time, reset_date = s.selected
+            date_match = re.search(r'(\d{4})-(\d{2})-(\d{2})', reset_date)
+            if not date_match:
+                tw(s.countdown_text,
+                   text='Countdown unavailable\nDate format not recognized.',
+                   color=(1, 0.65, 0.45))
+                teck(5.0, Call(s.update_countdown, token))
+                return
+
+            year, month, day = map(int, date_match.groups())
+            reset_day = datetime.date(year, month, day)
+            now = datetime.datetime.now()
+            time_match = re.search(r'(\d{1,2}):(\d{2})', reset_time)
+
+            if time_match:
+                hour, minute = map(int, time_match.groups())
+                target = datetime.datetime.combine(
+                    reset_day, datetime.time(hour, minute)
+                )
+                remaining = int((target - now).total_seconds())
+                if remaining <= 0:
+                    message = 'RESET TIME HAS ARRIVED'
+                    color = (1, 0.55, 0.4)
+                else:
+                    days, rem = divmod(remaining, 86400)
+                    hours, rem = divmod(rem, 3600)
+                    minutes, seconds = divmod(rem, 60)
+                    message = f'{days}d  {hours:02d}h  {minutes:02d}m  {seconds:02d}s'
+                    color = (0.35, 1, 0.68)
+                tw(s.countdown_text, text='TIME LEFT\n' + message,
+                   color=color)
+            else:
+                # The site provides a date but no exact clock time for these rows.
+                days_left = (reset_day - now.date()).days
+                if days_left > 0:
+                    target = datetime.datetime.combine(
+                        reset_day, datetime.time(0, 0)
+                    )
+                    remaining = max(0, int((target - now).total_seconds()))
+                    days, rem = divmod(remaining, 86400)
+                    hours, rem = divmod(rem, 3600)
+                    minutes, seconds = divmod(rem, 60)
+                    message = (
+                        f'{days}d  {hours:02d}h  {minutes:02d}m  {seconds:02d}s'
+                        '\nExact reset hour not provided by BSLIFE'
+                    )
+                    color = (1, 0.82, 0.4)
+                elif days_left == 0:
+                    message = 'TODAY  •  EXACT HOUR NOT PROVIDED'
+                    color = (1, 0.82, 0.4)
+                else:
+                    message = 'SCHEDULED DATE HAS PASSED'
+                    color = (1, 0.55, 0.4)
+                tw(s.countdown_text, text='DATE COUNTDOWN\n' + message,
+                   color=color)
+
+            teck(1.0, Call(s.update_countdown, token))
+        except Exception as exc:
+            try:
+                tw(s.countdown_text, text=f'Countdown error: {exc}',
+                   color=(1, 0.5, 0.4))
+            except Exception:
+                pass
 
 
 class ModsMenu:
@@ -1935,24 +1945,32 @@ class ModsMenu:
         tw(parent=s.w, text='Mods Menu', scale=1.2, position=(200, 575), h_align='center', color=(0, 1, 1))
 
         s.scroll = sw(parent=s.w, size=(340, 520), position=(30, 25))
-        s.container = cw(parent=s.scroll, size=(320, 1000), background=False)
 
         buttons = [
             ('Calculator', Calculator, (0, 0.3, 0.8)),
             ('Auto Buyer', AutoBuyerWindow, (0.2, 0.6, 0.8)),
             ('Auto React', ReactionEditorWindow, (0.8, 0.5, 0.2)),
             ('Auto Reply', AutoReplyEditorWindow, (0.3, 0.7, 0.4)),
-            ('Chat Translator', ChatTranslatorWindow, (0.15, 0.65, 0.65)),
             ('Spam', SpamWindow, (0.8, 0.3, 0.3)),
             ('Reconnect', ReconnectWindow, (0.4, 0.6, 0.4)),
-            ('Ping', PingWindow, (0.3, 0.7, 0.9)),
             ('Filter', FilterWindow, (0.7, 0.4, 0.9)),
-            ('Player Radar', RadarWindow, (0.15, 0.55, 0.55)),
+            ('Radar', 'RADAR', (0.72, 0.06, 0.36)),
+            ('File Manager', 'FILE_MANAGER', (0.48, 0.035, 0.25)),
+            ('Translate', 'TRANSLATE', (0.72, 0.12, 0.42)),
+            ('Ranking', RankingWindow, (0.12, 0.62, 0.55)),
             ('Edit Place', None, (0.6, 0.4, 0.7)),
         ]
 
+        num_buttons = len(buttons)
+        row_h = 65
+        # Keep the original scroll viewport; only remove unused blank padding.
+        total_h = num_buttons * row_h + 44
+
+        s.container = cw(parent=s.scroll, size=(320, total_h), background=False)
+
         s.item_buttons = []
-        y_pos = 940
+        y_pos = total_h - 24 - row_h
+
         for label, cls, color in buttons:
             btn = bw(
                 parent=s.container,
@@ -1966,9 +1984,7 @@ class ModsMenu:
                 text_scale=0.8
             )
             s.item_buttons.append(btn)
-            y_pos -= 65
-
-        cw(s.container, size=(320, 1000))
+            y_pos -= row_h
 
         gs('swish').play()
 
@@ -1976,7 +1992,13 @@ class ModsMenu:
         gs('swish').play()
         try:
             AR.swish(s.w)
-            if cls is None:
+            if cls == 'RADAR':
+                teck(0.15, _open_radar)
+            elif cls == 'FILE_MANAGER':
+                teck(0.15, _open_file_manager)
+            elif cls == 'TRANSLATE':
+                teck(0.15, lambda: TranslateWindow(s.w))
+            elif cls is None:
                 if s.mods_button_ref is not None:
                     teck(0.15, lambda: EditPlaceWindow(s.w, s.mods_button_ref))
                 else:
@@ -1989,54 +2011,133 @@ class ModsMenu:
 
 SELL_PATTERN = re.compile(r'Sell ID:\s*(\w+)')
 BUY_PATTERN = re.compile(r'(\w+):\s*Buy\s*<\s*([\d,]+)\s+(\w+)\s*\([^)]+\)\s*>\s*for\s*([\d,]+)\s*coins(?:\?.*)?')
-
-
-def _remember_processed(store, key, max_items=1000):
-    if key in store:
-        return False
-    store.add(key)
-    while len(store) > max_items:
-        try:
-            store.pop()
-        except KeyError:
-            break
-    return True
+FAST_BUY_MAX_TOTAL = 100000
+_fast_buy_last_message = ''
+_fast_buy_last_count = 0
+_fast_buy_seen_messages = set()
+_fast_buy_last_snapshot = None
+_fast_buy_initialized = False
+_fast_buy_pending_code = None
+_fast_buy_listing_allowed = False
+_fast_buy_seen_ids = set()
 
 
 def process_sell(item_id):
-    key = str(item_id).strip()
-    if not key or key in processed_sell_ids:
-        return False
-    # Mark only after the chat command has actually been accepted locally.
-    if safe_chat_send(f"b {key}"):
-        _remember_processed(processed_sell_ids, key)
-        return True
-    return False
+    item_id = str(item_id).strip()
+    if not item_id or item_id in processed_sell_ids:
+        return
+    if safe_chat_send('b ' + item_id):
+        processed_sell_ids.add(item_id)
+        if len(processed_sell_ids) > 500:
+            processed_sell_ids.pop()
 
 
 def process_buy(item_id, count, item_name, total_price):
+    """Validate each final buy prompt once and answer immediately."""
+    item_id = str(item_id).strip()
+    if item_id and item_id in processed_buy_ids:
+        return
+    current_limits = _get_cached_limits()
+    allowed = False
     try:
-        count = int(count)
-        total_price = int(total_price)
-        item_name = str(item_name).lower().strip()
-        item_id = str(item_id).strip()
-        if not item_id or count <= 0 or total_price < 0:
+        if count > 0 and 0 <= total_price <= FAST_BUY_MAX_TOTAL:
+            allowed = total_price / float(count) <= float(current_limits.get(item_name, -1))
+    except Exception:
+        allowed = False
+    if safe_chat_send('1 ' if allowed else '0 '):
+        if item_id:
+            processed_buy_ids.add(item_id)
+            if len(processed_buy_ids) > 500:
+                processed_buy_ids.pop()
+
+
+def _fast_buy_listing_is_allowed(message):
+    """Use the fastBuy_V2 listing price check, with current editable limits."""
+    try:
+        if '💰Sell <' not in message:
             return False
-        bid_key = f"{item_id}_{item_name}_{count}_{total_price}"
-        if bid_key in processed_buy_ids:
+        body = message.split('💰Sell <', 1)[1].replace(',', '')
+        parts = body.split()
+        count = int(parts[0])
+        item_name = parts[1].lower()
+        # The source fast-buy format puts the total amount at token 4.
+        total = int(parts[4][:-1])
+        limits = _get_cached_limits()
+        return (count > 0 and total <= FAST_BUY_MAX_TOTAL and
+                total / float(count) <= float(limits.get(item_name, -1)))
+    except Exception:
+        # Fallback for the alternate server line format already handled by the mod.
+        try:
+            match = re.search(r'💰Sell\s*<\s*([\d,]+)\s+(\w+).*?>\s*for\s*([\d,]+)\s*coins', message)
+            if not match:
+                return False
+            count = int(match.group(1).replace(',', ''))
+            item_name = match.group(2).lower()
+            total = int(match.group(3).replace(',', ''))
+            return (count > 0 and total <= FAST_BUY_MAX_TOTAL and
+                    total / float(count) <= float(_get_cached_limits().get(item_name, -1)))
+        except Exception:
             return False
-        current_limits = _get_cached_limits()
-        if item_name not in current_limits:
-            sent = safe_chat_send("0 ")
+
+
+def _fast_buy_handle_message(message):
+    global _fast_buy_pending_code, _fast_buy_listing_allowed
+    if not isinstance(message, str) or 'Server' not in message:
+        return
+    if '💰Sell <' in message:
+        _fast_buy_listing_allowed = _fast_buy_listing_is_allowed(message)
+        return
+    if '💰Sell ID: ' in message and _fast_buy_listing_allowed:
+        item_id = message.split('💰Sell ID: ', 1)[1].strip().split()[0]
+        if item_id not in _fast_buy_seen_ids:
+            _fast_buy_seen_ids.add(item_id)
+            if len(_fast_buy_seen_ids) > 150:
+                _fast_buy_seen_ids.clear()
+            _fast_buy_pending_code = item_id
+            safe_chat_send('b ' + item_id)
+        _fast_buy_listing_allowed = False
+        return
+    if '💳Buy < ' in message and _fast_buy_pending_code:
+        try:
+            # Same server response parsing/order used by fastBuy_V2_16.py.
+            parts = message.split(': ')
+            code = parts[1].strip()
+            details = parts[2].replace(',', '')
+            if code != _fast_buy_pending_code:
+                return
+            tokens = details.split()
+            count = int(tokens[2])
+            item_name = tokens[3].lower()
+            total = int(tokens[7])
+            process_buy(code, count, item_name, total)
+            _fast_buy_pending_code = None
+        except Exception as exc:
+            print('Fast buyer parse error: %s' % exc)
+            _fast_buy_pending_code = None
+
+
+def _fast_buy_loop():
+    global _fast_buy_last_message, _fast_buy_last_count
+    global _fast_buy_last_snapshot, _fast_buy_initialized
+    try:
+        messages = list(GCM() or [])
+        if not _fast_buy_initialized:
+            _fast_buy_last_snapshot = messages[:]
+            _fast_buy_initialized = True
+            _fast_buy_last_count = len(messages)
         else:
-            unit_price = total_price / count
-            sent = safe_chat_send("1 " if unit_price <= float(current_limits[item_name]) else "0 ")
-        if sent:
-            _remember_processed(processed_buy_ids, bid_key, 1500)
-        return sent
+            new_messages = _chat_delta(messages, _fast_buy_last_snapshot or [])
+            if auto_buyer_enabled:
+                for message in new_messages:
+                    fingerprint = str(message)
+                    _fast_buy_handle_message(fingerprint)
+                    _fast_buy_last_message = fingerprint
+            _fast_buy_last_snapshot = messages[:]
+            _fast_buy_last_count = len(messages)
     except Exception as exc:
-        print(f'Auto Buyer processing error: {exc}')
-        return False
+        print('Fast buyer loop error: %s' % exc)
+    finally:
+        teck(0.15, _fast_buy_loop)
 
 
 def check_reaction(msg):
@@ -2208,6 +2309,19 @@ def stop_auto_reconnect():
     push("Auto Reconnect: OFF", color=(1, 0.5, 0))
 
 
+def _show_mahyar_credit():
+    message = 'Create By Mahyar\nChannel Tel : @Horn_Ch'
+    try:
+        push(message, color=(1.0, 0.30, 0.72), top=True)
+    except TypeError:
+        try:
+            push(message, color=(1.0, 0.30, 0.72))
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 # ba_meta require api 9
 # ba_meta export babase.Plugin
 class byMahyar(Plugin):
@@ -2216,16 +2330,21 @@ class byMahyar(Plugin):
         try: my_own_name = APP.plus.get_v1_account_name()
         except: my_own_name = None
 
-        s.last_msg_hash = ""
-        s.last_calc_hash = ""
+        try:
+            initial_chat = list(GCM() or [])
+        except Exception:
+            initial_chat = []
+        s.last_chat_snapshot = initial_chat[:]
+        s.last_calc_snapshot = initial_chat[:]
 
         teck(0.5, s.ear)
         teck(0.5, s.calc_ear)
         teck(1, s.reconnect_ear)
-        teck(1.0, s.radar_ear)
+        teck(2.0, _sb_check_enemy_roster)
+        teck(0.15, _fast_buy_loop)
+        teck(2.5, _show_mahyar_credit)
 
         from bauiv1lib import party
-        install_chat_translator_hook(party)
         o = party.PartyWindow.__init__
 
         def e(self, *a, **k):
@@ -2239,8 +2358,14 @@ class byMahyar(Plugin):
             try:
                 saved_x = float(saved_x)
                 saved_y = float(saved_y)
+                # Ignore stale/off-screen coordinates left by older window sizes.
+                if not (0 <= saved_x <= max(0, self._width - 90) and
+                        0 <= saved_y <= max(0, self._height - 35)):
+                    saved_x, saved_y = float(default_x), float(default_y)
             except:
                 saved_x, saved_y = float(default_x), float(default_y)
+            saved_x = min(max(0.0, saved_x), max(0.0, float(self._width) - 90.0))
+            saved_y = min(max(0.0, saved_y), max(0.0, float(self._height) - 35.0))
 
             b_mods = AR.bw(
                 position=(saved_x, saved_y),
@@ -2251,110 +2376,78 @@ class byMahyar(Plugin):
             )
             bw(b_mods, on_activate_call=lambda: s.delayed_open(ModsMenu, b_mods))
 
+            # Re-apply after the PartyWindow has completed its layout. Some game UI
+            # versions reset child positions during the first layout pass.
+            def _restore_mods_button_position():
+                try:
+                    if b_mods.exists():
+                        px, py = get_mods_button_position(default_x, default_y)
+                        px = min(max(0.0, float(px)), max(0.0, float(self._width) - 90.0))
+                        py = min(max(0.0, float(py)), max(0.0, float(self._height) - 35.0))
+                        bw(b_mods, position=(px, py))
+                except Exception as exc:
+                    print('Mods position restore error: %s' % exc)
+            teck(0.1, _restore_mods_button_position)
+
             return r
 
         party.PartyWindow.__init__ = e
 
+        # Translate the text widget after the original chat row is created.
+        # This changes only this client's UI; outgoing/server chat is untouched.
+        original_add_msg = party.PartyWindow._add_msg
+        if not getattr(party.PartyWindow, "_mahyar_translate_hook", False):
+            def _mahyar_local_translate_add_msg(self, msg):
+                original_add_msg(self, msg)
+                try:
+                    widget = self._chat_texts[-1] if self._chat_texts else None
+                except Exception:
+                    widget = None
+                if translate_enabled:
+                    _queue_incoming_translation(msg, widget)
+            party.PartyWindow._add_msg = _mahyar_local_translate_add_msg
+            party.PartyWindow._mahyar_translate_hook = True
+
     def ear(s):
         try:
-            messages = GCM() or []
+            messages = list(GCM() or [])
             teck(0.15, s.ear)
-            current = tuple(str(item) for item in messages)
-            previous = getattr(s, '_chat_snapshot', ())
-            if current == previous:
-                return
-            overlap = 0
-            max_overlap = min(len(previous), len(current))
-            for size in range(max_overlap, 0, -1):
-                if previous[-size:] == current[:size]:
-                    overlap = size
-                    break
-            if not previous:
-                new_messages = current[-1:]
-            elif overlap:
-                new_messages = current[overlap:]
-            else:
-                # History may have been reset or truncated; process the newest
-                # entry once instead of replaying the entire chat log.
-                new_messages = current[-1:]
-            s._chat_snapshot = current
-
+            new_messages = _chat_delta(messages, getattr(s, 'last_chat_snapshot', []))
+            s.last_chat_snapshot = messages[:]
             for msg in new_messages:
-                try:
-                    if auto_buyer_enabled:
-                        sell_match = SELL_PATTERN.search(msg)
-                        if sell_match:
-                            process_sell(sell_match.group(1))
-                        buy_match = BUY_PATTERN.search(msg)
-                        if buy_match:
-                            process_buy(
-                                buy_match.group(1),
-                                int(buy_match.group(2).replace(',', '')),
-                                buy_match.group(3).lower(),
-                                int(buy_match.group(4).replace(',', ''))
-                            )
-                except Exception as exc:
-                    print(f'Auto Buyer message error: {exc}')
-                try:
-                    check_spam_command(msg)
-                except Exception as exc:
-                    print(f'Spam command handler error: {exc}')
-                try:
-                    check_auto_reply(msg)
-                except Exception as exc:
-                    print(f'Auto Reply handler error: {exc}')
-                try:
-                    check_filter(msg)
-                except Exception as exc:
-                    print(f'Filter handler error: {exc}')
-                try:
-                    check_reaction(msg)
-                except Exception as exc:
-                    print(f'Auto React handler error: {exc}')
+                if not isinstance(msg, str):
+                    continue
+                try: check_spam_command(msg)
+                except Exception: pass
+                try: check_auto_reply(msg)
+                except Exception: pass
+                try: check_filter(msg)
+                except Exception: pass
+                try: check_reaction(msg)
+                except Exception: pass
         except Exception as e:
-            try:
-                teck(0.25, s.ear)
-            except Exception:
-                pass
+            try: teck(0.15, s.ear)
+            except Exception: pass
             print(f"Error in ear: {e}")
 
     def calc_ear(s):
         try:
-            messages = GCM() or []
-            teck(0.2, s.calc_ear)
-            current = tuple(str(item) for item in messages)
-            previous = getattr(s, '_calc_chat_snapshot', ())
-            if current == previous:
-                return
-            overlap = 0
-            for size in range(min(len(previous), len(current)), 0, -1):
-                if previous[-size:] == current[:size]:
-                    overlap = size
-                    break
-            if not previous:
-                new_messages = current[-1:]
-            elif overlap:
-                new_messages = current[overlap:]
-            else:
-                new_messages = current[-1:]
-            s._calc_chat_snapshot = current
-            for last_msg in new_messages:
-                try:
-                    if not is_own_chat_message(last_msg):
-                        continue
-                    if ': ' not in last_msg:
-                        continue
-                    content = last_msg.split(': ', 1)[1].strip()
-                    result = detect_calculation(content)
-                    if result:
-                        safe_chat_send(result)
-                except Exception as exc:
-                    print(f'Calculator message error: {exc}')
+            messages = list(GCM() or [])
+            teck(0.5, s.calc_ear)
+            new_messages = _chat_delta(messages, getattr(s, 'last_calc_snapshot', []))
+            s.last_calc_snapshot = messages[:]
+            for line in new_messages:
+                if not isinstance(line, str) or ': ' not in line:
+                    continue
+                sender, content = line.split(': ', 1)
+                if not my_own_name or sender.strip().casefold() != str(my_own_name).casefold():
+                    continue
+                result = detect_calculation(content.strip())
+                if result:
+                    safe_chat_send(result)
         except Exception as e:
-            try:
-                teck(0.25, s.calc_ear)
-            except Exception:
-                pass
+            try: teck(0.5, s.calc_ear)
+            except Exception: pass
             print(f"Error in calc_ear: {e}")
 
     def reconnect_ear(s):
@@ -2368,12 +2461,758 @@ class byMahyar(Plugin):
                 pass
             print(f"Error in reconnect_ear: {e}")
 
-    def radar_ear(s):
-        try:
-            teck(1.0, s.radar_ear)
-            radar_check()
-        except Exception as e:
-            print(f"Error in radar_ear: {e}")
-
     def delayed_open(s, cls, btn):
         teck(0.05, lambda: cls(btn))
+
+# ---------------------------------------------------------------------------
+# MAHYAR PINK RADAR + FILE MANAGER (merged into the original test.py)
+# ---------------------------------------------------------------------------
+import os as _sb_os
+import babase
+import bascenev1 as bs
+
+_SB_ACCENT = (1.0, 0.28, 0.68)
+_SB_PANEL_BG = (0.055, 0.018, 0.060)
+_SB_PANEL_INNER = (0.12, 0.035, 0.095)
+_SB_TEXT = (1.0, 0.82, 0.93)
+
+
+def _sb_config_get(key, default=None):
+    try:
+        value = babase.app.config.get(key, default)
+        return value if value is not None else default
+    except Exception:
+        return default
+
+
+def _sb_config_set(key, value):
+    try:
+        babase.app.config[key] = value
+        babase.app.config.commit()
+        return True
+    except Exception:
+        return False
+
+
+def _sb_roster():
+    """Read the online players and their raw server-provided roster fields."""
+    try:
+        raw = bs.get_game_roster() or []
+    except Exception:
+        raw = []
+    result = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        players = [p for p in (entry.get("players") or []) if isinstance(p, dict)]
+        cid = entry.get("client_id", entry.get("clientID", entry.get("clientid", -1)))
+        try:
+            cid = int(cid)
+        except Exception:
+            cid = -1
+        names = []
+        for player in players:
+            name = (player.get("name_full") or player.get("nameFull") or
+                    player.get("name") or player.get("name_full_raw"))
+            if name:
+                names.append(str(name))
+        display = entry.get("display_string") or entry.get("displayString") or ""
+        if not names and display:
+            names.append(str(display))
+        if not names and cid < 0:
+            continue
+        result.append({"client_id": cid, "name": names[0] if names else "Player",
+                       "names": names, "account_id": entry.get("account_id", entry.get("accountID")),
+                       "raw": entry})
+    return result
+
+
+class _SBPanel:
+    def __init__(self, title, accent=_SB_ACCENT, width=980, height=680):
+        try:
+            sw, sh = bui.get_virtual_screen_size()
+        except Exception:
+            sw, sh = width, height
+        self._width = min(width, max(420, int(sw - 30)))
+        self._height = min(height, max(440, int(sh - 30)))
+        x = max(10, (sw - self._width) * 0.5)
+        y = max(10, (sh - self._height) * 0.5)
+        self._closed = False
+        self.root_widget = bui.containerwidget(
+            parent=gsw("overlay_stack"), position=(x, y),
+            size=(self._width, self._height), transition="in_scale",
+            scale=1.0, color=_SB_PANEL_BG)
+        bui.textwidget(parent=self.root_widget,
+                       position=(18, self._height - 62),
+                       size=(self._width - 90, 42), text=title,
+                       h_align="left", v_align="center", scale=1.15,
+                       color=accent, shadow=1.0, flatness=0.2)
+        bui.textwidget(parent=self.root_widget,
+                       position=(18, self._height - 88),
+                       size=(self._width - 36, 20),
+                       text="",
+                       h_align="left", v_align="center", scale=0.55,
+                       color=(1.0, 0.42, 0.76))
+        bw(parent=self.root_widget,
+           position=(self._width - 58, self._height - 66), size=(38, 38),
+           button_type="square", label="✕", text_scale=0.9,
+           color=(0.62, 0.06, 0.30), textcolor=(1, 1, 1),
+           on_activate_call=bui.WeakCall(self.close))
+
+    def make_scroll(self, content_height):
+        margin = 18
+        sy = 54
+        sh = self._height - 160
+        sw = self._width - 2 * margin
+        scroll = bui.scrollwidget(parent=self.root_widget,
+                                  position=(margin, sy), size=(sw, sh),
+                                  highlight=False, capture_arrows=True)
+        content = bui.containerwidget(parent=scroll,
+                                      size=(sw, max(sh, int(content_height))),
+                                      background=False)
+        return content, sw, max(sh, int(content_height))
+
+    def close(self):
+        self._closed = True
+        try:
+            bui.containerwidget(edit=self.root_widget, transition="out_scale")
+        except Exception:
+            try:
+                bui.widget(edit=self.root_widget, delete=True)
+            except Exception:
+                pass
+
+
+
+_SB_CONFIG_ENEMIES = "Mahyar Saved Enemies"
+_SB_CONFIG_PLAYER_COMMANDS = "Mahyar Radar Player Commands"
+_sb_enemies = []
+_sb_player_commands = {}
+_sb_enemy_announced_this_session = set()
+
+
+def _sb_load_player_commands():
+    global _sb_player_commands
+    raw = _sb_config_get(_SB_CONFIG_PLAYER_COMMANDS, {})
+    cleaned = {}
+    if isinstance(raw, dict):
+        for ident, command in raw.items():
+            ident = str(ident).strip()[:120]
+            command = str(command).strip().lstrip('%')[:24]
+            if ident and re.fullmatch(r'[A-Za-z0-9_]+', command):
+                cleaned[ident] = command
+    _sb_player_commands = cleaned
+
+
+def _sb_save_player_commands():
+    _sb_config_set(_SB_CONFIG_PLAYER_COMMANDS, _sb_player_commands)
+
+
+def _sb_load_enemies():
+    global _sb_enemies
+    # Migrate the previous internal setting name without showing old branding.
+    raw = _sb_config_get(_SB_CONFIG_ENEMIES, None)
+    if raw is None:
+        raw = _sb_config_get("StudioBon Radar Enemies", [])
+    cleaned = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                ident = str(item.get("id", "")).strip()[:100]
+                label = str(item.get("name", "Player")).strip()[:60]
+                if ident and not any(x.get("id", "").casefold() == ident.casefold() for x in cleaned):
+                    cleaned.append({"id": ident, "name": label or "Player"})
+    _sb_enemies = cleaned
+
+
+def _sb_save_enemies():
+    _sb_config_set(_SB_CONFIG_ENEMIES, _sb_enemies)
+
+
+def _sb_person_device_id(person):
+    """Read V2/device/account display identity from nested server roster data."""
+    if not isinstance(person, dict):
+        return None
+    raw = person.get("raw", person)
+    wanted = (
+        "account_display_string", "account_display_name", "account_name",
+        "device_name", "device_display_string", "device_display_name",
+        "v2_name", "v2name", "v2_alias", "device_alias", "device",
+        "device_id", "deviceid", "display_string", "account_id_string", "account_id", "accountid",
+    )
+    values = []
+    def walk(obj, depth=0):
+        if depth > 6:
+            return
+        if isinstance(obj, dict):
+            for key in wanted:
+                for actual_key, value in obj.items():
+                    if str(actual_key).casefold() == key.casefold() and value is not None:
+                        values.append((key, value))
+            for value in obj.values():
+                if isinstance(value, (dict, list, tuple)):
+                    walk(value, depth + 1)
+        elif isinstance(obj, (list, tuple)):
+            for value in obj:
+                if isinstance(value, (dict, list, tuple)):
+                    walk(value, depth + 1)
+    walk(raw)
+    for key in wanted:
+        value = person.get(key)
+        if value is not None:
+            values.append((key, value))
+    visible_name = str(person.get("name", "")).strip().casefold()
+    for key, value in values:
+        try:
+            ident = str(value).strip()
+        except Exception:
+            continue
+        if not ident or ident.casefold() in ("none", "unknown", "player", "server"):
+            continue
+        if ident.casefold() == visible_name:
+            continue
+        # Short numeric roster IDs (e.g. 137) are not Device/V2 identities.
+        if ident.isdigit() and len(ident) < 6:
+            continue
+        if re.search(r"(?i)(android|pc)\d{3,}|^[0-9a-f]{12,}$|^pb-[a-z0-9-]{6,}$", ident):
+            return ident
+        # Alias-like strings such as Ostokhon are accepted only from a device/account field.
+        if key.casefold() not in ("account_id", "accountid") and len(ident) >= 4 and re.search(r"[A-Za-z]", ident):
+            return ident
+    return None
+
+
+def _sb_person_stable_id(person):
+    """Identity used by the enemy list: the server-provided device/V2 identity."""
+    return _sb_person_device_id(person)
+
+
+def _sb_add_enemy(person):
+    try:
+        ident = _sb_person_stable_id(person)
+        if not ident:
+            push("Device/V2 این بازیکن از اطلاعات سرور پیدا نشد؛ چیزی ذخیره نشد.", color=(1, 0.25, 0.25))
+            return
+        if any(str(item.get("id", "")).casefold() == ident.casefold() for item in _sb_enemies):
+            push("این Device/V2 از قبل در لیست دشمنان است", color=(1, 0.4, 0.25))
+            return
+        player_name = str(person.get("name", "Player"))[:60] if isinstance(person, dict) else "Player"
+        _sb_enemies.append({"id": ident, "name": player_name})
+        _sb_save_enemies()
+        push("Enemy saved", color=(1.0, 0.30, 0.72))
+        _open_radar()
+    except Exception as exc:
+        try: push("Radar add error: %s" % str(exc)[:100], color=(1, 0.2, 0.2))
+        except Exception: pass
+
+
+def _sb_remove_enemy(ident):
+    global _sb_enemies
+    _sb_enemies = [item for item in _sb_enemies if item.get("id", "").casefold() != str(ident).casefold()]
+    _sb_save_enemies()
+    _open_enemy_list()
+
+
+_enemy_list_window = None
+
+def _open_enemy_list():
+    global _enemy_list_window
+    try:
+        if _enemy_list_window is not None:
+            _enemy_list_window.close()
+        _enemy_list_window = _EnemyListWindow()
+    except Exception as exc:
+        try: push("Enemy list error: %s" % exc, color=(1, 0.3, 0.3))
+        except Exception: pass
+
+
+def _sb_enemy_match_key(enemy, roster_person):
+    """Match a saved enemy by stable identity, with exact-name fallback."""
+    saved_id = str(enemy.get("id", "")).strip().casefold()
+    live_id = str(_sb_person_stable_id(roster_person) or "").strip().casefold()
+    if saved_id and live_id and saved_id == live_id:
+        return "id:" + saved_id
+    saved_name = str(enemy.get("name", "")).strip().casefold()
+    live_name = str(roster_person.get("name", "")).strip().casefold()
+    if saved_name and live_name and saved_name == live_name:
+        return "name:" + saved_name
+    return None
+
+
+def _sb_check_enemy_roster():
+    """Show a local alert whenever a saved enemy appears in the current roster."""
+    global _sb_enemy_announced_this_session
+    try:
+        roster = _sb_roster()
+        present_now = set()
+        for person in roster:
+            for enemy in _sb_enemies:
+                match_key = _sb_enemy_match_key(enemy, person)
+                if not match_key:
+                    continue
+                present_now.add(match_key)
+                if match_key not in _sb_enemy_announced_this_session:
+                    _sb_enemy_announced_this_session.add(match_key)
+                    enemy_name = str(person.get("name") or enemy.get("name") or "Player")
+                    push("Enemy (%s) is here" % enemy_name,
+                         color=(0.25, 1.0, 0.42), top=True)
+                break
+        # Clear departed enemies so a later rejoin triggers another alert.
+        _sb_enemy_announced_this_session.intersection_update(present_now)
+    except Exception as exc:
+        print("Enemy roster check error: " + str(exc))
+    try:
+        teck(2.0, _sb_check_enemy_roster)
+    except Exception:
+        pass
+
+
+_sb_load_enemies()
+_sb_load_player_commands()
+
+
+class _EnemyListWindow(_SBPanel):
+    def __init__(self):
+        # A larger, brighter custom panel with clear online status.
+        super().__init__("ENEMYS", accent=(1.0, 0.38, 0.78), width=1120, height=820)
+        try:
+            bui.containerwidget(edit=self.root_widget, color=(0.13, 0.035, 0.15))
+        except Exception:
+            pass
+        total = len(_sb_enemies)
+        try:
+            roster = _sb_roster()
+        except Exception:
+            roster = []
+        online_by_enemy = {}
+        for item in _sb_enemies:
+            for person in roster:
+                if _sb_enemy_match_key(item, person):
+                    online_by_enemy[str(item.get("id", "")).casefold()] = str(
+                        person.get("name") or item.get("name") or "Player")
+                    break
+
+        bui.textwidget(parent=self.root_widget,
+            position=(24, self._height - 132), size=(self._width - 220, 38),
+            text="SAVED ENEMIES  •  %d     |     ONLINE  •  %d" % (total, len(online_by_enemy)),
+            h_align="left", v_align="center", scale=0.82,
+            color=(1.0, 0.76, 0.92), shadow=0.8)
+        bw(parent=self.root_widget, position=(self._width - 176, self._height - 136),
+           size=(150, 42), button_type="square", label="REFRESH",
+           text_scale=0.66, color=(0.82, 0.12, 0.49), textcolor=(1, 1, 1),
+           on_activate_call=_open_enemy_list)
+
+        margin = 22
+        view_y = 58
+        view_h = self._height - 212
+        inner_w = self._width - 2 * margin
+        scroll = bui.scrollwidget(parent=self.root_widget,
+            position=(margin, view_y), size=(inner_w, view_h),
+            highlight=False, capture_arrows=True)
+        row_h = 94
+        content_h = max(view_h, total * row_h + 20)
+        content = bui.containerwidget(parent=scroll,
+            size=(inner_w, content_h), background=False)
+        if not _sb_enemies:
+            bui.textwidget(parent=content, position=(12, content_h - 100),
+                size=(inner_w - 24, 68), text="NO SAVED ENEMIES",
+                h_align="center", v_align="center", scale=1.0,
+                color=(1.0, 0.78, 0.93))
+        for idx, item in enumerate(_sb_enemies):
+            y = content_h - 86 - idx * row_h
+            ident_key = str(item.get("id", "")).casefold()
+            online_name = online_by_enemy.get(ident_key)
+            card_color = (0.19, 0.12, 0.22) if idx % 2 == 0 else (0.23, 0.10, 0.22)
+            bw(parent=content, position=(5, y - 2), size=(inner_w - 10, 82),
+               button_type="square", label="", color=card_color, enable_sound=False)
+            bui.textwidget(parent=content, position=(22, y + 43),
+                size=(inner_w - 260, 30), text=str(item.get("name", "Player"))[:46],
+                h_align="left", v_align="center", scale=0.82,
+                color=(1.0, 0.82, 0.94))
+            bui.textwidget(parent=content, position=(22, y + 15),
+                size=(inner_w - 270, 24), text=str(item.get("id", ""))[:86],
+                h_align="left", v_align="center", scale=0.57,
+                color=(1.0, 0.52, 0.82))
+            if online_name:
+                bui.textwidget(parent=content, position=(inner_w - 250, y + 37),
+                    size=(150, 28), text="IS HERE", h_align="center",
+                    v_align="center", scale=0.78,
+                    color=(0.25, 1.0, 0.42), shadow=1.0)
+                bui.textwidget(parent=content, position=(inner_w - 250, y + 13),
+                    size=(150, 20), text="ONLINE", h_align="center",
+                    v_align="center", scale=0.52,
+                    color=(0.55, 1.0, 0.65))
+            else:
+                bui.textwidget(parent=content, position=(inner_w - 250, y + 25),
+                    size=(150, 26), text="OFFLINE", h_align="center",
+                    v_align="center", scale=0.65,
+                    color=(0.72, 0.65, 0.76))
+            # Slightly larger action target for easier tapping.
+            bw(parent=content, position=(inner_w - 112, y + 17), size=(94, 48),
+               button_type="square", label="REMOVE", text_scale=0.58,
+               color=(0.78, 0.10, 0.39), textcolor=(1, 1, 1),
+               on_activate_call=lambda ident=item["id"]: _sb_remove_enemy(ident))
+
+
+
+def _open_radar_command(person):
+    try:
+        ident = _sb_person_stable_id(person)
+        if not ident:
+            push("برای این بازیکن شناسه ثابت از سرور دریافت نشد؛ دستور ذخیره نشد.",
+                 color=(1, 0.35, 0.35))
+            return
+        _RadarPlayerCommandWindow(person, ident)
+    except Exception as exc:
+        push("Radar command error: " + str(exc)[:80], color=(1, 0.3, 0.3))
+
+
+class _RadarPlayerCommandWindow(_SBPanel):
+    def __init__(self, person, stable_id):
+        self.person = person
+        self.stable_id = str(stable_id)
+        super().__init__("PLAYER COMMAND", width=500, height=300)
+        self.command_input = bui.textwidget(
+            parent=self.root_widget, position=(28, 145), size=(self._width - 56, 42),
+            text=_sb_player_commands.get(self.stable_id, ''),
+            editable=True, description="Command code (example: k)",
+            h_align="center", v_align="center", scale=0.8,
+            color=(1, 1, 1), maxwidth=self._width - 80)
+        bui.textwidget(parent=self.root_widget,
+            position=(24, 205), size=(self._width - 48, 34),
+            text="Saved by stable account/device ID • current Client ID is refreshed before RUN",
+            h_align="center", v_align="center", scale=0.52,
+            color=(1.0, 0.72, 0.88))
+        bw(parent=self.root_widget, position=(22, 70), size=(135, 42),
+           button_type="square", label="SAVE", text_scale=0.7,
+           color=(0.10, 0.48, 0.24), textcolor=(1, 1, 1),
+           on_activate_call=self.save_command)
+        bw(parent=self.root_widget, position=(181, 70), size=(135, 42),
+           button_type="square", label="RUN NOW", text_scale=0.7,
+           color=(0.08, 0.28, 0.68), textcolor=(1, 1, 1),
+           on_activate_call=self.run_command)
+        bw(parent=self.root_widget, position=(340, 70), size=(135, 42),
+           button_type="square", label="DELETE", text_scale=0.7,
+           color=(0.62, 0.06, 0.30), textcolor=(1, 1, 1),
+           on_activate_call=self.delete_command)
+        self.status = bui.textwidget(parent=self.root_widget,
+            position=(20, 25), size=(self._width - 40, 28),
+            text="Enter command code without the % sign.",
+            h_align="center", v_align="center", scale=0.56,
+            color=(1.0, 0.72, 0.88))
+
+    def _get_code(self):
+        value = str(bui.textwidget(query=self.command_input) or '').strip().lstrip('%')
+        if not re.fullmatch(r'[A-Za-z0-9_]{1,24}', value):
+            return ''
+        return value
+
+    def save_command(self):
+        code = self._get_code()
+        if not code:
+            bui.textwidget(edit=self.status, text="Invalid command code.")
+            return
+        _sb_player_commands[self.stable_id] = code
+        _sb_save_player_commands()
+        bui.textwidget(edit=self.status, text="Saved for this stable player identity.")
+        push("Player command saved", color=(0.35, 1.0, 0.55))
+
+    def run_command(self):
+        code = self._get_code() or _sb_player_commands.get(self.stable_id, '')
+        if not code:
+            bui.textwidget(edit=self.status, text="Save a command first.")
+            return
+        # Resolve the current CID from the live roster; never reuse an old CID.
+        current = None
+        for person in _sb_roster():
+            live_ident = _sb_person_stable_id(person)
+            if live_ident and live_ident.casefold() == self.stable_id.casefold():
+                current = person
+                break
+        if current is None or int(current.get("client_id", -1)) < 0:
+            bui.textwidget(edit=self.status, text="This player is not currently online.")
+            return
+        command = "%%%s %d" % (code, int(current["client_id"]))
+        if safe_chat_send(command):
+            bui.textwidget(edit=self.status, text="Sent using current CID: %s" % current["client_id"])
+        else:
+            bui.textwidget(edit=self.status, text="Could not send command.")
+
+    def delete_command(self):
+        _sb_player_commands.pop(self.stable_id, None)
+        _sb_save_player_commands()
+        bui.textwidget(edit=self.command_input, text="")
+        bui.textwidget(edit=self.status, text="Saved command deleted.")
+
+
+_radar_window = None
+
+
+def _open_radar():
+    global _radar_window
+    try:
+        if _radar_window is not None:
+            _radar_window.close()
+        _radar_window = _MahyarRadarWindow()
+    except Exception as exc:
+        try: push("Radar error: %s" % exc, color=(1, 0.3, 0.3))
+        except Exception: pass
+
+
+class _MahyarRadarWindow(_SBPanel):
+    """Radar uses the same roster fields as the reference PlayerInfo manager."""
+    def __init__(self):
+        super().__init__("RADAR",
+                         accent=(1.0, 0.30, 0.72), height=720)
+        try: bui.containerwidget(edit=self.root_widget, color=(0.075, 0.018, 0.12))
+        except Exception: pass
+        # Dedicated Enemys section opens the user's saved enemy list.
+        bw(parent=self.root_widget, position=(20, self._height - 116), size=(150, 42),
+            button_type="square", label="ENEMYS", text_scale=0.72,
+            color=(0.72, 0.045, 0.34), textcolor=(1, 1, 1),
+            on_activate_call=_open_enemy_list)
+        try:
+            roster = _sb_roster()
+        except Exception:
+            roster = []
+        bui.textwidget(parent=self.root_widget, position=(190, self._height - 112),
+            size=(self._width - 212, 36), text="ONLINE PLAYERS  •  %d" % len(roster),
+            h_align="left", v_align="center", scale=0.78, color=(1.0, 0.72, 0.88))
+        margin = 18
+        viewport_y = 54
+        viewport_h = max(180, self._height - 178)
+        inner_w = self._width - 2 * margin
+        scroll = bui.scrollwidget(parent=self.root_widget, position=(margin, viewport_y),
+            size=(inner_w, viewport_h), highlight=False, capture_arrows=True)
+        content_h = max(viewport_h, len(roster) * 76 + 48)
+        content = bui.containerwidget(parent=scroll, size=(inner_w, content_h), background=False)
+        known = {item["id"].casefold() for item in _sb_enemies}
+        headers = (("PLAYER NAME", 12), ("CLIENT ID", 270), ("DEVICE ID", 390))
+        for title, x in headers:
+            bui.textwidget(parent=content, position=(x, content_h - 28), size=(160, 22),
+                text=title, h_align="left", v_align="center", scale=0.58,
+                color=(1.0, 0.48, 0.80))
+        for idx, person in enumerate(roster):
+            y = content_h - 78 - idx * 76
+            name = str(person.get("name", "Player"))
+            cid = str(person.get("client_id", -1))
+            ident = _sb_person_stable_id(person)
+            is_enemy = bool(ident and ident.casefold() in known)
+            bg = (0.24, 0.06, 0.10) if is_enemy else ((0.06, 0.12, 0.22) if idx % 2 == 0 else (0.035, 0.085, 0.17))
+            bw(parent=content, position=(5, y), size=(inner_w - 10, 62),
+                button_type="square", label="", color=bg, enable_sound=False)
+            bui.textwidget(parent=content, position=(12, y + 16), size=(240, 36),
+                text=name[:36], h_align="left", v_align="center", scale=0.7,
+                color=(1.0, 0.35, 0.72) if is_enemy else (1, 1, 1))
+            bui.textwidget(parent=content, position=(270, y + 16), size=(100, 36),
+                text=cid, h_align="left", v_align="center", scale=0.65,
+                color=(1.0, 0.72, 0.88))
+            bui.textwidget(parent=content, position=(390, y + 16), size=(max(80, inner_w - 600), 36),
+                text=ident or "ID unavailable", h_align="left", v_align="center",
+                scale=0.58, color=(1.0, 0.35, 0.72) if is_enemy else (0.6, 1.0, 0.68))
+            bw(parent=content, position=(inner_w - 205, y + 13), size=(88, 36),
+                button_type="square", label="CMD",
+                text_scale=0.58, color=(0.08, 0.28, 0.62), textcolor=(1, 1, 1),
+                on_activate_call=lambda p=person: _open_radar_command(p))
+            bw(parent=content, position=(inner_w - 112, y + 13), size=(105, 36),
+                button_type="square",
+                label="ADDED" if is_enemy else "ADD ENEMY",
+                text_scale=0.48, color=(0.32, 0.035, 0.20) if is_enemy else (0.62, 0.025, 0.06),
+                textcolor=(1, 1, 1), on_activate_call=lambda p=person: _sb_add_enemy(p))
+        if not roster:
+            bui.textwidget(parent=content, position=(10, content_h - 90), size=(inner_w - 20, 60),
+                text="No players online",
+                h_align="center", v_align="center", scale=0.8, color=_SB_TEXT)
+        bw(parent=self.root_widget, position=(20, 12), size=(self._width - 40, 34),
+            button_type="square", label="REFRESH RADAR", text_scale=0.7,
+            color=(0.025, 0.16, 0.48), textcolor=(1, 1, 1),
+            on_activate_call=_open_radar)
+
+
+
+_file_manager_window = None
+
+
+def _open_file_manager():
+    global _file_manager_window
+    try:
+        if _file_manager_window is not None:
+            _file_manager_window.close()
+        _file_manager_window = _MahyarFileManagerWindow()
+    except Exception as exc:
+        try:
+            push("File Manager error: %s" % str(exc)[:100], color=(1, 0.3, 0.3))
+        except Exception:
+            pass
+
+
+class _MahyarFileManagerWindow(_SBPanel):
+    def __init__(self):
+        super().__init__("FILE MANAGER", accent=(1.0, 0.30, 0.72),
+                         width=760, height=560)
+        try:
+            bui.containerwidget(edit=self.root_widget, color=(0.065, 0.018, 0.095))
+        except Exception:
+            pass
+        try:
+            env = babase.env()
+            self.mod_path = str(env.get("python_directory_user") or "")
+        except Exception:
+            self.mod_path = ""
+        if not self.mod_path:
+            self.mod_path = _sb_os.path.dirname(_sb_os.path.abspath(__file__))
+        bui.textwidget(parent=self.root_widget,
+            position=(18, self._height - 125), size=(self._width - 36, 24),
+            text="INSTALLED MOD FILES  •  Tap a row's trash icon to remove a file",
+            h_align="left", v_align="center", scale=0.58,
+            color=(1.0, 0.72, 0.89))
+        self._status = bui.textwidget(parent=self.root_widget,
+            position=(18, 18), size=(self._width - 210, 26),
+            text="Ready", h_align="left", v_align="center", scale=0.58,
+            color=(1.0, 0.48, 0.80))
+        bw(parent=self.root_widget, position=(self._width - 180, 14), size=(88, 32),
+           button_type="square", label="↻ Refresh", text_scale=0.55,
+           color=(0.68, 0.06, 0.34), textcolor=(1, 1, 1),
+           on_activate_call=self.refresh_files)
+        bw(parent=self.root_widget, position=(self._width - 88, 14), size=(70, 32),
+           button_type="square", label="PYC", text_scale=0.58,
+           color=(0.48, 0.035, 0.22), textcolor=(1, 1, 1),
+           on_activate_call=self.confirm_delete_all_pyc)
+        self._scroll = bui.scrollwidget(parent=self.root_widget,
+            position=(16, 56), size=(self._width - 32, self._height - 194),
+            highlight=False, capture_arrows=True)
+        self._scroll_w = self._width - 32
+        self._scroll_h = self._height - 194
+        self._content = bui.containerwidget(parent=self._scroll,
+            size=(self._scroll_w, self._scroll_h), background=False)
+        self.refresh_files()
+
+    def refresh_files(self):
+        try:
+            for child in self._content.get_children():
+                child.delete()
+        except Exception:
+            pass
+        try:
+            files = []
+            for name in _sb_os.listdir(self.mod_path):
+                path = _sb_os.path.join(self.mod_path, name)
+                if _sb_os.path.isfile(path):
+                    files.append({"name": name, "path": path,
+                                  "size": _sb_os.path.getsize(path)})
+            files.sort(key=lambda item: item["name"].casefold())
+            if not files:
+                bui.textwidget(parent=self._content,
+                    position=(12, self._scroll_h - 55),
+                    size=(self._scroll_w - 24, 42), text="No files found in the mods folder",
+                    h_align="center", v_align="center", scale=0.72,
+                    color=(1.0, 0.78, 0.25))
+                bui.textwidget(edit=self._status, text="0 files")
+                return
+            row_h = 34
+            content_h = max(self._scroll_h, len(files) * row_h + 20)
+            bui.containerwidget(edit=self._content, size=(self._scroll_w, content_h))
+            for idx, item in enumerate(files):
+                y = content_h - row_h - 8 - idx * row_h
+                row_bg = (0.055, 0.12, 0.27) if idx % 2 == 0 else (0.04, 0.085, 0.21)
+                bw(parent=self._content, position=(5, y - 2),
+                   size=(self._scroll_w - 10, row_h - 2), button_type="square",
+                   label="", color=row_bg, enable_sound=False)
+                name = item["name"]
+                if len(name) > 42:
+                    name = name[:39] + "..."
+                if item["name"].endswith(".py"):
+                    file_color = (1.0, 0.48, 0.80)
+                elif item["name"].endswith(".pyc"):
+                    file_color = (1.0, 0.32, 0.68)
+                elif item["name"].endswith(".json"):
+                    file_color = (1.0, 0.68, 0.84)
+                else:
+                    file_color = (1.0, 0.85, 0.94)
+                bui.textwidget(parent=self._content,
+                    position=(14, y + 2), size=(self._scroll_w - 230, 24),
+                    text=name, h_align="left", v_align="center", scale=0.59,
+                    color=file_color)
+                size = item["size"]
+                size_text = ("%0.1f MB" % (size / 1048576.0) if size >= 1048576
+                             else ("%0.1f KB" % (size / 1024.0) if size >= 1024
+                                   else "%d B" % size))
+                bui.textwidget(parent=self._content,
+                    position=(self._scroll_w - 195, y + 2), size=(90, 24),
+                    text=size_text, h_align="right", v_align="center", scale=0.52,
+                    color=(1.0, 0.62, 0.84))
+                bw(parent=self._content, position=(self._scroll_w - 88, y + 1),
+                   size=(32, 25), button_type="square", label="🗑",
+                   text_scale=0.55, color=(0.68, 0.035, 0.28),
+                   textcolor=(1, 1, 1),
+                   on_activate_call=lambda p=item["path"], n=item["name"]: self.confirm_delete_file(p, n))
+            bui.textwidget(edit=self._status, text="%d files • mods folder" % len(files))
+        except Exception as exc:
+            try:
+                bui.textwidget(parent=self._content,
+                    position=(12, self._scroll_h - 55),
+                    size=(self._scroll_w - 24, 42),
+                    text="Error: " + str(exc)[:100],
+                    h_align="center", v_align="center", scale=0.65,
+                    color=(1.0, 0.5, 0.5))
+                bui.textwidget(edit=self._status, text="Could not read mods folder")
+            except Exception:
+                pass
+
+    def _confirm_window(self, title, confirm_label, callback):
+        width, height = 360, 150
+        try:
+            sw, sh = bui.get_virtual_screen_size()
+        except Exception:
+            sw, sh = 800, 600
+        x, y = max(10, (sw - width) * 0.5), max(10, (sh - height) * 0.5)
+        win = bui.containerwidget(parent=gsw("overlay_stack"),
+            position=(x, y), size=(width, height), transition="in_scale",
+            scale=1.0, color=(0.10, 0.018, 0.075))
+        bui.textwidget(parent=win, position=(18, 82), size=(width - 36, 42),
+            text=title, h_align="center", v_align="center", scale=0.68,
+            color=(1.0, 0.68, 0.86))
+        bw(parent=win, position=(width - 48, height - 48), size=(32, 32),
+           button_type="square", label="✕", text_scale=0.7,
+           color=(0.4, 0.08, 0.12), textcolor=(1, 1, 1),
+           on_activate_call=lambda: bui.containerwidget(edit=win, transition="out_scale"))
+        def confirmed():
+            try:
+                callback()
+            finally:
+                try: bui.containerwidget(edit=win, transition="out_scale")
+                except Exception: pass
+        bw(parent=win, position=(width / 2 - 65, 22), size=(130, 36),
+           button_type="square", label=confirm_label, text_scale=0.65,
+           color=(0.68, 0.035, 0.28), textcolor=(1, 1, 1),
+           on_activate_call=confirmed)
+
+    def confirm_delete_file(self, file_path, file_name):
+        def delete():
+            try:
+                _sb_os.remove(file_path)
+                push("Deleted: " + file_name, color=(0.35, 1.0, 0.55))
+                self.refresh_files()
+            except Exception as exc:
+                push("Delete failed: " + str(exc)[:80], color=(1, 0.3, 0.3))
+        self._confirm_window('Delete "%s"?' % file_name[:36], "🗑 DELETE", delete)
+
+    def confirm_delete_all_pyc(self):
+        def delete_all():
+            deleted = 0
+            try:
+                for name in _sb_os.listdir(self.mod_path):
+                    if name.endswith(".pyc"):
+                        try:
+                            _sb_os.remove(_sb_os.path.join(self.mod_path, name))
+                            deleted += 1
+                        except Exception:
+                            pass
+                push("Deleted %d .pyc files" % deleted, color=(0.35, 1.0, 0.55))
+                self.refresh_files()
+            except Exception as exc:
+                push("Delete failed: " + str(exc)[:80], color=(1, 0.3, 0.3))
+        self._confirm_window("Delete all .pyc cache files?", "DELETE PYC", delete_all)
+
+
+
