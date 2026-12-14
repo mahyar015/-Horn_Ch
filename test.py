@@ -365,8 +365,10 @@ def _chat_delta(current, previous):
 TRANSLATE_CONFIG_KEY = 'mahyar_translate_enabled'
 TRANSLATE_LANGUAGE_KEY = 'mahyar_translate_target_language'
 TRANSLATE_OUTGOING_CONFIG_KEY = 'mahyar_translate_outgoing_english'
+TRANSLATE_FORCE_PERSIAN_KEY = 'mahyar_translate_force_persian'
 translate_enabled = bool(app.config.get(TRANSLATE_CONFIG_KEY, False))
 translate_outgoing_enabled = bool(app.config.get(TRANSLATE_OUTGOING_CONFIG_KEY, False))
+translate_force_persian_enabled = bool(app.config.get(TRANSLATE_FORCE_PERSIAN_KEY, False))
 translate_target_language = str(app.config.get(TRANSLATE_LANGUAGE_KEY, 'fa') or 'fa')
 _translate_lock = threading.Lock()
 _translate_queue = queue.Queue()
@@ -446,7 +448,7 @@ def _translate_worker_loop():
     global _translate_worker_active
     while True:
         try:
-            sender, original, widget = _translate_queue.get_nowait()
+            sender, original, widget, target_language = _translate_queue.get_nowait()
         except queue.Empty:
             with _translate_lock:
                 if _translate_queue.empty():
@@ -454,11 +456,11 @@ def _translate_worker_loop():
                     return
             continue
         try:
-            key = (translate_target_language, original)
+            key = (target_language, original)
             translated = _translate_cache.get(key)
             if translated is None:
                 try:
-                    translated = _translate_to_language(original)
+                    translated = _translate_to_language(original, target_language)
                 except Exception as exc:
                     print('Incoming chat translate failed: %s' % exc)
                     translated = ''
@@ -478,16 +480,16 @@ def _translate_worker_loop():
             _translate_queue.task_done()
 
 
-def _queue_incoming_translation(message, widget=None):
+def _queue_incoming_translation(message, widget=None, force_persian=False):
     global _translate_worker_active
-    if not translate_enabled or not isinstance(message, str) or not message.strip():
+    if not (translate_enabled or translate_force_persian_enabled or force_persian) or not isinstance(message, str) or not message.strip():
         return
     sender = ''
     content = message.strip()
     if ': ' in content:
         sender, content = content.split(': ', 1)
         sender = sender.strip()
-    if re.search(r'[\u0600-\u06FF]', content) or not re.search(r'[A-Za-z]', content):
+    if not re.search(r'[A-Za-z]', content):
         return
     fingerprint = (sender.casefold(), content)
     with _translate_lock:
@@ -498,7 +500,8 @@ def _queue_incoming_translation(message, widget=None):
         if len(_translate_seen_order) > 400:
             expired = _translate_seen_order.pop(0)
             _translate_seen.discard(expired)
-        _translate_queue.put((sender, content, widget))
+        target_language = 'fa' if (force_persian or translate_force_persian_enabled) else translate_target_language
+        _translate_queue.put((sender, content, widget, target_language))
         should_start = not _translate_worker_active
         if should_start:
             _translate_worker_active = True
@@ -521,6 +524,18 @@ def _set_translate_enabled(value):
         pass
     push('ترجمه محلی روشن شد' if translate_enabled else 'ترجمه محلی خاموش شد',
          color=(0.25, 1.0, 0.4) if translate_enabled else (1.0, 0.55, 0.25))
+
+
+def _set_force_persian_enabled(value):
+    global translate_force_persian_enabled
+    translate_force_persian_enabled = bool(value)
+    try:
+        app.config[TRANSLATE_FORCE_PERSIAN_KEY] = translate_force_persian_enabled
+        app.config.commit()
+    except Exception:
+        pass
+    push('حالت فقط فارسی روشن شد' if translate_force_persian_enabled else 'حالت فقط فارسی خاموش شد',
+         color=(0.25, 1.0, 0.4) if translate_force_persian_enabled else (1.0, 0.55, 0.25))
 
 
 def _set_translate_language(code):
@@ -563,33 +578,40 @@ class TranslateLanguageWindow:
 
 class TranslateWindow:
     def __init__(self, source):
-        self.w = AR.cw(source=source, size=(310, 270), ps=AR.UIS() * 0.3)
-        AR.add_close_button(self.w, position=(280, 235))
+        self.w = AR.cw(source=source, size=(330, 330), ps=AR.UIS() * 0.3)
+        AR.add_close_button(self.w, position=(300, 295))
         tw(parent=self.w, text='TRANSLATE', scale=0.9,
-           position=(155, 235), h_align='center', color=(1, 0.45, 0.78))
-        tw(parent=self.w, text='Incoming messages: translate to selected language',
-           scale=0.48, position=(155, 202), h_align='center',
+           position=(165, 295), h_align='center', color=(1, 0.45, 0.78))
+        tw(parent=self.w, text='Incoming messages: selected language',
+           scale=0.48, position=(165, 263), h_align='center',
            color=(0.88, 0.82, 0.92))
         self.language_btn = bw(
-            parent=self.w, label=self._language_label(), size=(250, 35),
-            position=(30, 158), on_activate_call=Call(self.open_languages),
+            parent=self.w, label=self._language_label(), size=(270, 34),
+            position=(30, 218), on_activate_call=Call(self.open_languages),
             color=(0.28, 0.22, 0.42), textcolor=(1, 1, 1),
-            button_type='square', text_scale=0.65)
+            button_type='square', text_scale=0.62)
         self.toggle_btn = bw(
-            parent=self.w, label='ON' if translate_enabled else 'OFF',
-            size=(250, 38), position=(30, 105),
+            parent=self.w, label='INCOMING TRANSLATION: ' + ('ON' if translate_enabled else 'OFF'),
+            size=(270, 38), position=(30, 166),
             on_activate_call=Call(self.toggle),
             color=(0.12, 0.62, 0.25) if translate_enabled else (0.62, 0.16, 0.22),
-            textcolor=(1, 1, 1), button_type='square', text_scale=0.78)
+            textcolor=(1, 1, 1), button_type='square', text_scale=0.60)
+        self.force_persian_btn = bw(
+            parent=self.w,
+            label='FA ONLY: ' + ('ON' if translate_force_persian_enabled else 'OFF'),
+            size=(270, 38), position=(30, 112),
+            on_activate_call=Call(self.toggle_force_persian),
+            color=(0.12, 0.62, 0.25) if translate_force_persian_enabled else (0.24, 0.20, 0.34),
+            textcolor=(1, 1, 1), button_type='square', text_scale=0.68)
         self.outgoing_toggle_btn = bw(
             parent=self.w,
-            label='SEND ENGLISH: ON' if translate_outgoing_enabled else 'SEND ENGLISH: OFF',
-            size=(250, 38), position=(30, 48),
+            label='SEND ENGLISH: ' + ('ON' if translate_outgoing_enabled else 'OFF'),
+            size=(270, 38), position=(30, 58),
             on_activate_call=Call(self.toggle_outgoing),
             color=(0.12, 0.62, 0.25) if translate_outgoing_enabled else (0.62, 0.16, 0.22),
-            textcolor=(1, 1, 1), button_type='square', text_scale=0.68)
-        tw(parent=self.w, text='Your typed message is translated before sending.',
-           scale=0.45, position=(155, 22), h_align='center',
+            textcolor=(1, 1, 1), button_type='square', text_scale=0.65)
+        tw(parent=self.w, text='FA ONLY replaces English chat with Persian locally.',
+           scale=0.43, position=(165, 27), h_align='center',
            color=(0.88, 0.82, 0.92))
         gs('swish').play()
 
@@ -602,10 +624,17 @@ class TranslateWindow:
 
     def toggle(self):
         _set_translate_enabled(not translate_enabled)
-        bw(self.toggle_btn, label='ON' if translate_enabled else 'OFF',
+        bw(self.toggle_btn, label='INCOMING TRANSLATION: ' + ('ON' if translate_enabled else 'OFF'),
            color=(0.12, 0.62, 0.25) if translate_enabled else (0.62, 0.16, 0.22))
         gs('dingSmall').play()
 
+
+    def toggle_force_persian(self):
+        _set_force_persian_enabled(not translate_force_persian_enabled)
+        bw(self.force_persian_btn,
+           label='FA ONLY: ' + ('ON' if translate_force_persian_enabled else 'OFF'),
+           color=(0.12, 0.62, 0.25) if translate_force_persian_enabled else (0.24, 0.20, 0.34))
+        gs('dingSmall').play()
 
     def toggle_outgoing(self):
         global translate_outgoing_enabled
@@ -2455,12 +2484,31 @@ class byMahyar(Plugin):
         original_add_msg = party.PartyWindow._add_msg
         if not getattr(party.PartyWindow, "_mahyar_translate_hook", False):
             def _mahyar_local_translate_add_msg(self, msg):
+                try:
+                    raw = str(msg or '')
+                    body = raw.split(': ', 1)[1] if ': ' in raw else raw
+                    is_english = bool(re.search(r'[A-Za-z]', body))
+                    if translate_force_persian_enabled and is_english:
+                        if ': ' in raw:
+                            sender = raw.split(': ', 1)[0]
+                            shown = sender + ': در حال ترجمه…'
+                        else:
+                            shown = 'در حال ترجمه…'
+                        original_add_msg(self, shown)
+                        try:
+                            widget = self._chat_texts[-1] if self._chat_texts else None
+                        except Exception:
+                            widget = None
+                        _queue_incoming_translation(raw, widget, force_persian=True)
+                        return
+                except Exception as exc:
+                    print('FA-only chat hook error: %s' % exc)
                 original_add_msg(self, msg)
                 try:
                     widget = self._chat_texts[-1] if self._chat_texts else None
                 except Exception:
                     widget = None
-                if translate_enabled:
+                if translate_enabled or translate_force_persian_enabled:
                     _queue_incoming_translation(msg, widget)
             party.PartyWindow._add_msg = _mahyar_local_translate_add_msg
             party.PartyWindow._mahyar_translate_hook = True
@@ -2619,7 +2667,7 @@ class _SBPanel:
     def make_scroll(self, content_height):
         margin = 18
         sy = 54
-        sh = self._height - 160
+        sh = self._height - 120
         sw = self._width - 2 * margin
         scroll = bui.scrollwidget(parent=self.root_widget,
                                   position=(margin, sy), size=(sw, sh),
@@ -2915,8 +2963,8 @@ class _EnemyListWindow(_SBPanel):
            on_activate_call=_open_enemy_list)
 
         margin = 22
-        view_y = 58
-        view_h = self._height - 212
+        view_y = 24
+        view_h = self._height - 172
         inner_w = self._width - 2 * margin
         scroll = bui.scrollwidget(parent=self.root_widget,
             position=(margin, view_y), size=(inner_w, view_h),
@@ -3072,74 +3120,85 @@ def _open_radar():
 
 
 class _MahyarRadarWindow(_SBPanel):
-    """Radar uses the same roster fields as the reference PlayerInfo manager."""
+    """Responsive, card-based player radar."""
     def __init__(self):
-        super().__init__("RADAR",
-                         accent=(1.0, 0.30, 0.72), height=720)
-        try: bui.containerwidget(edit=self.root_widget, color=(0.075, 0.018, 0.12))
-        except Exception: pass
-        # Dedicated Enemys section opens the user's saved enemy list.
-        bw(parent=self.root_widget, position=(20, self._height - 116), size=(150, 42),
-            button_type="square", label="ENEMYS", text_scale=0.72,
-            color=(0.72, 0.045, 0.34), textcolor=(1, 1, 1),
-            on_activate_call=_open_enemy_list)
+        super().__init__("PLAYER RADAR", accent=(0.35, 0.88, 1.0), height=720)
+        try:
+            bui.containerwidget(edit=self.root_widget, color=(0.025, 0.045, 0.085))
+        except Exception:
+            pass
         try:
             roster = _sb_roster()
         except Exception:
             roster = []
-        bui.textwidget(parent=self.root_widget, position=(190, self._height - 112),
-            size=(self._width - 212, 36), text="ONLINE PLAYERS  •  %d" % len(roster),
-            h_align="left", v_align="center", scale=0.78, color=(1.0, 0.72, 0.88))
-        margin = 18
-        viewport_y = 54
-        viewport_h = max(180, self._height - 178)
-        inner_w = self._width - 2 * margin
-        scroll = bui.scrollwidget(parent=self.root_widget, position=(margin, viewport_y),
-            size=(inner_w, viewport_h), highlight=False, capture_arrows=True)
-        content_h = max(viewport_h, len(roster) * 76 + 48)
-        content = bui.containerwidget(parent=scroll, size=(inner_w, content_h), background=False)
+        online_count = len(roster)
         known = {item["id"].casefold() for item in _sb_enemies}
-        headers = (("PLAYER NAME", 12), ("CLIENT ID", 270), ("DEVICE ID", 390))
-        for title, x in headers:
-            bui.textwidget(parent=content, position=(x, content_h - 28), size=(160, 22),
-                text=title, h_align="left", v_align="center", scale=0.58,
-                color=(1.0, 0.48, 0.80))
+        # Compact top toolbar; both actions remain visible on narrow screens.
+        bw(parent=self.root_widget, position=(18, self._height - 130), size=(126, 38),
+            button_type="square", label="ENEMY LIST", text_scale=0.60,
+            color=(0.55, 0.08, 0.27), textcolor=(1, 1, 1),
+            on_activate_call=_open_enemy_list)
+        bw(parent=self.root_widget, position=(self._width - 146, self._height - 130), size=(128, 38),
+            button_type="square", label="REFRESH", text_scale=0.62,
+            color=(0.05, 0.36, 0.58), textcolor=(1, 1, 1),
+            on_activate_call=_open_radar)
+        bui.textwidget(parent=self.root_widget,
+            position=(154, self._height - 128),
+            size=(max(90, self._width - 310), 34),
+            text="ONLINE  %d" % online_count,
+            h_align="center", v_align="center", scale=0.78,
+            color=(0.45, 0.92, 1.0), shadow=0.8)
+        margin = 14
+        viewport_y = 18
+        viewport_h = max(190, self._height - 166)
+        inner_w = self._width - 2 * margin
+        scroll = bui.scrollwidget(parent=self.root_widget,
+            position=(margin, viewport_y), size=(inner_w, viewport_h),
+            highlight=False, capture_arrows=True)
+        row_h = 86
+        content_h = max(viewport_h, len(roster) * row_h + 18)
+        content = bui.containerwidget(parent=scroll,
+            size=(inner_w, content_h), background=False)
+        if not roster:
+            bui.textwidget(parent=content,
+                position=(12, content_h - 112), size=(inner_w - 24, 72),
+                text="NO PLAYERS ONLINE\nJoin a server to see players here.",
+                h_align="center", v_align="center", scale=0.72,
+                color=(0.66, 0.78, 0.91))
         for idx, person in enumerate(roster):
-            y = content_h - 78 - idx * 76
+            y = content_h - 82 - idx * row_h
             name = str(person.get("name", "Player"))
             cid = str(person.get("client_id", -1))
             ident = _sb_person_stable_id(person)
             is_enemy = bool(ident and ident.casefold() in known)
-            bg = (0.24, 0.06, 0.10) if is_enemy else ((0.06, 0.12, 0.22) if idx % 2 == 0 else (0.035, 0.085, 0.17))
-            bw(parent=content, position=(5, y), size=(inner_w - 10, 62),
-                button_type="square", label="", color=bg, enable_sound=False)
-            bui.textwidget(parent=content, position=(12, y + 16), size=(240, 36),
-                text=name[:36], h_align="left", v_align="center", scale=0.7,
-                color=(1.0, 0.35, 0.72) if is_enemy else (1, 1, 1))
-            bui.textwidget(parent=content, position=(270, y + 16), size=(100, 36),
-                text=cid, h_align="left", v_align="center", scale=0.65,
-                color=(1.0, 0.72, 0.88))
-            bui.textwidget(parent=content, position=(390, y + 16), size=(max(80, inner_w - 600), 36),
-                text=ident or "ID unavailable", h_align="left", v_align="center",
-                scale=0.58, color=(1.0, 0.35, 0.72) if is_enemy else (0.6, 1.0, 0.68))
-            bw(parent=content, position=(inner_w - 205, y + 13), size=(88, 36),
-                button_type="square", label="CMD",
-                text_scale=0.58, color=(0.08, 0.28, 0.62), textcolor=(1, 1, 1),
+            card_color = (0.19, 0.065, 0.13) if is_enemy else ((0.055, 0.13, 0.20) if idx % 2 == 0 else (0.045, 0.105, 0.17))
+            bw(parent=content, position=(4, y - 3), size=(inner_w - 8, 76),
+                button_type="square", label="", color=card_color, enable_sound=False)
+            # Player name and status
+            bui.textwidget(parent=content, position=(13, y + 39),
+                size=(max(105, inner_w - 188), 28), text=name[:32],
+                h_align="left", v_align="center", scale=0.70,
+                color=(1.0, 0.48, 0.78) if is_enemy else (0.90, 0.96, 1.0),
+                shadow=0.7)
+            bui.textwidget(parent=content, position=(13, y + 12),
+                size=(inner_w - 28, 22),
+                text=("CID: %s   •   ID: %s" % (cid, ident or "unavailable"))[:105],
+                h_align="left", v_align="center", scale=0.48,
+                color=(0.70, 0.82, 0.94))
+            # Actions are right-aligned and remain inside the card on phones.
+            add_w = 88
+            cmd_w = 62
+            add_x = inner_w - add_w - 10
+            cmd_x = add_x - cmd_w - 6
+            bw(parent=content, position=(cmd_x, y + 38), size=(cmd_w, 28),
+                button_type="square", label="CMD", text_scale=0.53,
+                color=(0.04, 0.34, 0.62), textcolor=(1, 1, 1),
                 on_activate_call=lambda p=person: _open_radar_command(p))
-            bw(parent=content, position=(inner_w - 112, y + 13), size=(105, 36),
-                button_type="square",
-                label="ADDED" if is_enemy else "ADD ENEMY",
-                text_scale=0.48, color=(0.32, 0.035, 0.20) if is_enemy else (0.62, 0.025, 0.06),
-                textcolor=(1, 1, 1), on_activate_call=lambda p=person: _sb_add_enemy(p))
-        if not roster:
-            bui.textwidget(parent=content, position=(10, content_h - 90), size=(inner_w - 20, 60),
-                text="No players online",
-                h_align="center", v_align="center", scale=0.8, color=_SB_TEXT)
-        bw(parent=self.root_widget, position=(20, 12), size=(self._width - 40, 34),
-            button_type="square", label="REFRESH RADAR", text_scale=0.7,
-            color=(0.025, 0.16, 0.48), textcolor=(1, 1, 1),
-            on_activate_call=_open_radar)
-
+            bw(parent=content, position=(add_x, y + 38), size=(add_w, 28),
+                button_type="square", label="SAVED" if is_enemy else "ADD ENEMY",
+                text_scale=0.43, color=(0.43, 0.055, 0.22) if is_enemy else (0.08, 0.39, 0.29),
+                textcolor=(1, 1, 1),
+                on_activate_call=lambda p=person: _sb_add_enemy(p))
 
 
 _file_manager_window = None
@@ -3191,10 +3250,10 @@ class _MahyarFileManagerWindow(_SBPanel):
            color=(0.48, 0.035, 0.22), textcolor=(1, 1, 1),
            on_activate_call=self.confirm_delete_all_pyc)
         self._scroll = bui.scrollwidget(parent=self.root_widget,
-            position=(16, 56), size=(self._width - 32, self._height - 150),
+            position=(16, 28), size=(self._width - 32, self._height - 112),
             highlight=False, capture_arrows=True)
         self._scroll_w = self._width - 32
-        self._scroll_h = self._height - 150
+        self._scroll_h = self._height - 112
         self._content = bui.containerwidget(parent=self._scroll,
             size=(self._scroll_w, self._scroll_h), background=False)
         self.refresh_files()
