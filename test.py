@@ -364,7 +364,9 @@ def _chat_delta(current, previous):
 # ---------------------------------------------------------------------------
 TRANSLATE_CONFIG_KEY = 'mahyar_translate_enabled'
 TRANSLATE_LANGUAGE_KEY = 'mahyar_translate_target_language'
+TRANSLATE_OUTGOING_CONFIG_KEY = 'mahyar_translate_outgoing_english'
 translate_enabled = bool(app.config.get(TRANSLATE_CONFIG_KEY, False))
+translate_outgoing_enabled = bool(app.config.get(TRANSLATE_OUTGOING_CONFIG_KEY, False))
 translate_target_language = str(app.config.get(TRANSLATE_LANGUAGE_KEY, 'fa') or 'fa')
 _translate_lock = threading.Lock()
 _translate_queue = queue.Queue()
@@ -405,8 +407,8 @@ TRANSLATE_LANGUAGES = [
 
 
 
-def _translate_to_language(message):
-    target = translate_target_language or 'fa'
+def _translate_to_language(message, target_language=None):
+    target = str(target_language or translate_target_language or 'fa')
     query = urllib.parse.urlencode({
         'client': 'gtx', 'sl': 'auto', 'tl': target, 'dt': 't', 'q': message
     })
@@ -561,23 +563,34 @@ class TranslateLanguageWindow:
 
 class TranslateWindow:
     def __init__(self, source):
-        self.w = AR.cw(source=source, size=(310, 225), ps=AR.UIS() * 0.3)
-        AR.add_close_button(self.w, position=(280, 190))
+        self.w = AR.cw(source=source, size=(310, 270), ps=AR.UIS() * 0.3)
+        AR.add_close_button(self.w, position=(280, 235))
         tw(parent=self.w, text='TRANSLATE', scale=0.9,
-           position=(155, 190), h_align='center', color=(1, 0.45, 0.78))
-        tw(parent=self.w, text='Choose target language:', scale=0.53,
-           position=(155, 157), h_align='center', color=(0.88, 0.82, 0.92))
+           position=(155, 235), h_align='center', color=(1, 0.45, 0.78))
+        tw(parent=self.w, text='Incoming messages: translate to selected language',
+           scale=0.48, position=(155, 202), h_align='center',
+           color=(0.88, 0.82, 0.92))
         self.language_btn = bw(
             parent=self.w, label=self._language_label(), size=(250, 35),
-            position=(30, 112), on_activate_call=Call(self.open_languages),
+            position=(30, 158), on_activate_call=Call(self.open_languages),
             color=(0.28, 0.22, 0.42), textcolor=(1, 1, 1),
             button_type='square', text_scale=0.65)
         self.toggle_btn = bw(
             parent=self.w, label='ON' if translate_enabled else 'OFF',
-            size=(250, 42), position=(30, 48),
+            size=(250, 38), position=(30, 105),
             on_activate_call=Call(self.toggle),
             color=(0.12, 0.62, 0.25) if translate_enabled else (0.62, 0.16, 0.22),
-            textcolor=(1, 1, 1), button_type='square', text_scale=0.85)
+            textcolor=(1, 1, 1), button_type='square', text_scale=0.78)
+        self.outgoing_toggle_btn = bw(
+            parent=self.w,
+            label='SEND ENGLISH: ON' if translate_outgoing_enabled else 'SEND ENGLISH: OFF',
+            size=(250, 38), position=(30, 48),
+            on_activate_call=Call(self.toggle_outgoing),
+            color=(0.12, 0.62, 0.25) if translate_outgoing_enabled else (0.62, 0.16, 0.22),
+            textcolor=(1, 1, 1), button_type='square', text_scale=0.68)
+        tw(parent=self.w, text='Your typed message is translated before sending.',
+           scale=0.45, position=(155, 22), h_align='center',
+           color=(0.88, 0.82, 0.92))
         gs('swish').play()
 
     def _language_label(self):
@@ -591,6 +604,23 @@ class TranslateWindow:
         _set_translate_enabled(not translate_enabled)
         bw(self.toggle_btn, label='ON' if translate_enabled else 'OFF',
            color=(0.12, 0.62, 0.25) if translate_enabled else (0.62, 0.16, 0.22))
+        gs('dingSmall').play()
+
+
+    def toggle_outgoing(self):
+        global translate_outgoing_enabled
+        translate_outgoing_enabled = not translate_outgoing_enabled
+        try:
+            app.config[TRANSLATE_OUTGOING_CONFIG_KEY] = translate_outgoing_enabled
+            app.config.commit()
+        except Exception:
+            pass
+        bw(self.outgoing_toggle_btn,
+           label='SEND ENGLISH: ON' if translate_outgoing_enabled else 'SEND ENGLISH: OFF',
+           color=(0.12, 0.62, 0.25) if translate_outgoing_enabled else (0.62, 0.16, 0.22))
+        push('Outgoing English translation enabled' if translate_outgoing_enabled
+             else 'Outgoing English translation disabled',
+             color=(0.25, 1.0, 0.4) if translate_outgoing_enabled else (1.0, 0.55, 0.25))
         gs('dingSmall').play()
 
 
@@ -2341,10 +2371,37 @@ class byMahyar(Plugin):
         teck(0.5, s.calc_ear)
         teck(1, s.reconnect_ear)
         teck(2.0, _sb_check_enemy_roster)
+        _sb_prime_player_command_presence()
+        teck(1.0, _sb_check_saved_player_commands)
         teck(0.15, _fast_buy_loop)
         teck(2.5, _show_mahyar_credit)
 
         from bauiv1lib import party
+
+        # Translate manually typed chat text before it reaches the server.
+        # Commands beginning with % or / are left unchanged.
+        try:
+            if not getattr(bascenev1, '_mahyar_outgoing_translate_hook', False):
+                _original_bascenev1_chatmessage = bascenev1.chatmessage
+
+                def _mahyar_outgoing_chatmessage(message, *args, **kwargs):
+                    outgoing = str(message)
+                    if (translate_outgoing_enabled and outgoing.strip()
+                            and not outgoing.lstrip().startswith(('%', '/'))):
+                        try:
+                            outgoing = _translate_to_language(outgoing, 'en')
+                        except Exception as exc:
+                            print('Outgoing translation failed: %s' % exc)
+                    return _original_bascenev1_chatmessage(outgoing, *args, **kwargs)
+
+                bascenev1.chatmessage = _mahyar_outgoing_chatmessage
+                # Some game builds import chatmessage directly into party.py.
+                if hasattr(party, 'chatmessage'):
+                    party.chatmessage = _mahyar_outgoing_chatmessage
+                bascenev1._mahyar_outgoing_translate_hook = True
+        except Exception as exc:
+            print('Outgoing chat hook error: %s' % exc)
+
         o = party.PartyWindow.__init__
 
         def e(self, *a, **k):
@@ -2589,6 +2646,7 @@ _SB_CONFIG_PLAYER_COMMANDS = "Mahyar Radar Player Commands"
 _sb_enemies = []
 _sb_player_commands = {}
 _sb_enemy_announced_this_session = set()
+_sb_player_command_present = set()
 
 
 def _sb_load_player_commands():
@@ -2763,6 +2821,60 @@ def _sb_check_enemy_roster():
         print("Enemy roster check error: " + str(exc))
     try:
         teck(2.0, _sb_check_enemy_roster)
+    except Exception:
+        pass
+
+
+def _sb_prime_player_command_presence():
+    """Remember who is already online when the mod starts."""
+    global _sb_player_command_present
+    try:
+        _sb_player_command_present = {
+            ident.casefold()
+            for person in _sb_roster()
+            for ident in [_sb_person_stable_id(person)]
+            if ident
+        }
+    except Exception as exc:
+        print('Initial player roster snapshot error: ' + str(exc))
+
+
+def _sb_check_saved_player_commands():
+    """Automatically run a saved command once when its player joins."""
+    global _sb_player_command_present
+    try:
+        roster = _sb_roster()
+        present_now = set()
+        commands_by_id = {
+            str(ident).strip().casefold(): str(command).strip().lstrip('%')
+            for ident, command in _sb_player_commands.items()
+            if str(ident).strip() and str(command).strip()
+        }
+        for person in roster:
+            ident = _sb_person_stable_id(person)
+            if not ident:
+                continue
+            key = ident.casefold()
+            present_now.add(key)
+            code = commands_by_id.get(key)
+            if not code or key in _sb_player_command_present:
+                continue
+            try:
+                cid = int(person.get('client_id', -1))
+            except Exception:
+                cid = -1
+            if cid < 0:
+                continue
+            if safe_chat_send('%%%s %d' % (code, cid)):
+                player_name = str(person.get('name') or 'Player')
+                push('Auto command sent for %s' % player_name,
+                     color=(0.25, 1.0, 0.42), top=True)
+        _sb_player_command_present.intersection_update(present_now)
+        _sb_player_command_present.update(present_now)
+    except Exception as exc:
+        print('Saved player auto-command error: ' + str(exc))
+    try:
+        teck(1.0, _sb_check_saved_player_commands)
     except Exception:
         pass
 
@@ -3079,10 +3191,10 @@ class _MahyarFileManagerWindow(_SBPanel):
            color=(0.48, 0.035, 0.22), textcolor=(1, 1, 1),
            on_activate_call=self.confirm_delete_all_pyc)
         self._scroll = bui.scrollwidget(parent=self.root_widget,
-            position=(16, 56), size=(self._width - 32, self._height - 194),
+            position=(16, 56), size=(self._width - 32, self._height - 150),
             highlight=False, capture_arrows=True)
         self._scroll_w = self._width - 32
-        self._scroll_h = self._height - 194
+        self._scroll_h = self._height - 150
         self._content = bui.containerwidget(parent=self._scroll,
             size=(self._scroll_w, self._scroll_h), background=False)
         self.refresh_files()
