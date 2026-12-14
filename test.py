@@ -444,6 +444,26 @@ def _translate_display_local(sender, original, translated, widget=None):
         print('Local translate display error: %s' % exc)
 
 
+def _restore_original_chat_local(sender, original, widget=None):
+    """Replace the temporary FA-only placeholder with the untouched original."""
+    try:
+        label = (str(sender).strip() + ': ') if sender else ''
+        display_text = label + str(original)
+        if widget is not None:
+            try:
+                if widget.exists():
+                    bui.textwidget(edit=widget, text=display_text)
+                    return
+            except Exception:
+                pass
+        try:
+            push(display_text, color=(0.88, 0.90, 0.96), top=True)
+        except TypeError:
+            push(display_text, color=(0.88, 0.90, 0.96))
+    except Exception as exc:
+        print('Original chat restore error: %s' % exc)
+
+
 def _translate_worker_loop():
     global _translate_worker_active
     while True:
@@ -468,11 +488,18 @@ def _translate_worker_loop():
                     _translate_cache[key] = translated
                     if len(_translate_cache) > 250:
                         _translate_cache.pop(next(iter(_translate_cache)))
-            if translated:
-                import babase as _translate_babase
+            import babase as _translate_babase
+            if translated and translated.strip() != original.strip():
                 _translate_babase.pushcall(
                     lambda s=sender, o=original, t=translated, w=widget:
                         _translate_display_local(s, o, t, w),
+                    from_other_thread=True)
+            else:
+                # Exactly one request was made. If it failed or returned no
+                # translation, never leave 'در حال ترجمه…' in the chat.
+                _translate_babase.pushcall(
+                    lambda s=sender, o=original, w=widget:
+                        _restore_original_chat_local(s, o, w),
                     from_other_thread=True)
         except Exception as exc:
             print('Translate worker error: %s' % exc)
@@ -656,7 +683,12 @@ class TranslateWindow:
 original_connect_to_party = original_connect
 
 def new_connect_to_party(address, port=43210, print_progress=False):
-    global server_ip, server_port
+    global server_ip, server_port, _sb_empty_roster_ticks
+    try:
+        _sb_player_command_present.clear()
+        _sb_empty_roster_ticks = 0
+    except Exception:
+        pass
     server_ip = address
     server_port = port
     save_server(address, port)
@@ -2003,7 +2035,8 @@ class ModsMenu:
 
         tw(parent=s.w, text='Mods Menu', scale=1.2, position=(200, 575), h_align='center', color=(0, 1, 1))
 
-        s.scroll = sw(parent=s.w, size=(340, 520), position=(30, 25))
+        # Larger viewport with a little breathing room at both ends.
+        s.scroll = sw(parent=s.w, size=(364, 540), position=(18, 14))
 
         buttons = [
             ('Calculator', Calculator, (0, 0.3, 0.8)),
@@ -2021,20 +2054,20 @@ class ModsMenu:
         ]
 
         num_buttons = len(buttons)
-        row_h = 65
-        # Keep the original scroll viewport; only remove unused blank padding.
-        total_h = num_buttons * row_h + 44
+        row_h = 70
+        # Extra top/bottom padding keeps the first and last buttons fully reachable.
+        total_h = num_buttons * row_h + 100
 
-        s.container = cw(parent=s.scroll, size=(320, total_h), background=False)
+        s.container = cw(parent=s.scroll, size=(344, total_h), background=False)
 
         s.item_buttons = []
-        y_pos = total_h - 24 - row_h
+        y_pos = total_h - 52 - row_h
 
         for label, cls, color in buttons:
             btn = bw(
                 parent=s.container,
                 label=label,
-                size=(300, 55),
+                size=(324, 58),
                 position=(10, y_pos),
                 on_activate_call=lambda c=cls: s.open_window(c),
                 color=color,
@@ -2695,6 +2728,7 @@ _sb_enemies = []
 _sb_player_commands = {}
 _sb_enemy_announced_this_session = set()
 _sb_player_command_present = set()
+_sb_empty_roster_ticks = 0
 
 
 def _sb_load_player_commands():
@@ -2875,7 +2909,8 @@ def _sb_check_enemy_roster():
 
 def _sb_prime_player_command_presence():
     """Remember who is already online when the mod starts."""
-    global _sb_player_command_present
+    global _sb_player_command_present, _sb_empty_roster_ticks
+    _sb_empty_roster_ticks = 0
     try:
         _sb_player_command_present = {
             ident.casefold()
@@ -2888,10 +2923,18 @@ def _sb_prime_player_command_presence():
 
 
 def _sb_check_saved_player_commands():
-    """Automatically run a saved command once when its player joins."""
-    global _sb_player_command_present
+    """Run each saved command once per server visit, not on roster refreshes."""
+    global _sb_player_command_present, _sb_empty_roster_ticks
     try:
         roster = _sb_roster()
+        if roster:
+            _sb_empty_roster_ticks = 0
+        else:
+            _sb_empty_roster_ticks += 1
+            # A brief empty roster can happen during a server refresh. Only
+            # treat 5 consecutive seconds with no roster as leaving the server.
+            if _sb_empty_roster_ticks >= 5:
+                _sb_player_command_present.clear()
         present_now = set()
         commands_by_id = {
             str(ident).strip().casefold(): str(command).strip().lstrip('%')
@@ -2914,11 +2957,12 @@ def _sb_check_saved_player_commands():
             if cid < 0:
                 continue
             if safe_chat_send('%%%s %d' % (code, cid)):
+                # Lock this identity immediately; roster polling must not
+                # trigger another CMD while the same server visit continues.
+                _sb_player_command_present.add(key)
                 player_name = str(person.get('name') or 'Player')
                 push('Auto command sent for %s' % player_name,
                      color=(0.25, 1.0, 0.42), top=True)
-        _sb_player_command_present.intersection_update(present_now)
-        _sb_player_command_present.update(present_now)
     except Exception as exc:
         print('Saved player auto-command error: ' + str(exc))
     try:
@@ -3156,7 +3200,7 @@ class _MahyarRadarWindow(_SBPanel):
             position=(margin, viewport_y), size=(inner_w, viewport_h),
             highlight=False, capture_arrows=True)
         row_h = 86
-        content_h = max(viewport_h, len(roster) * row_h + 18)
+        content_h = max(viewport_h, len(roster) * row_h + 112)
         content = bui.containerwidget(parent=scroll,
             size=(inner_w, content_h), background=False)
         if not roster:
@@ -3166,7 +3210,7 @@ class _MahyarRadarWindow(_SBPanel):
                 h_align="center", v_align="center", scale=0.72,
                 color=(0.66, 0.78, 0.91))
         for idx, person in enumerate(roster):
-            y = content_h - 82 - idx * row_h
+            y = content_h - 128 - idx * row_h
             name = str(person.get("name", "Player"))
             cid = str(person.get("client_id", -1))
             ident = _sb_person_stable_id(person)
